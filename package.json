@@ -1,0 +1,16 @@
+{
+  "name": "wispr-local",
+  "version": "1.0.0",
+  "description": "A private, offline, subscription-free dictation app for Windows, inspired by Wispr Flow. Speech is transcribed locally with Whisper (via whisper.cpp). Nothing leaves the machine.",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "playwright": "^1.65.2"
+  }
+}

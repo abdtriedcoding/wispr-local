@@ -1,0 +1,18 @@
+# Rust build output
+app/target/
+
+# Locally downloaded model weights
+models/
+
+# Node tooling
+node_modules/
+
+# Downloaded installers / binaries
+tools/
+
+# Logs and screenshot captures
+*.log
+shots*/
+
+# Local test recordings
+*.wav
