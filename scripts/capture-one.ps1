@@ -62,7 +62,7 @@ $bmp = New-Object System.Drawing.Bitmap $w, $hgt
 $g = [System.Drawing.Graphics]::FromImage($bmp)
 $g.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
 $g.Dispose()
-if (-not $Out) { $Out = Join-Path $PSScriptRoot ("capture-" + ($Title -replace '[^a-zA-Z0-9]', '-') + ".png") }
+if (-not $Out) { $Out = Join-Path (Split-Path $PSScriptRoot -Parent) ("capture-" + ($Title -replace '[^a-zA-Z0-9]', '-') + ".png") }
 $bmp.Save($Out, [System.Drawing.Imaging.ImageFormat]::Png)
 $bmp.Dispose()
 "$Title -> $Out ($w x $hgt)"
