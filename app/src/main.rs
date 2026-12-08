@@ -174,8 +174,8 @@ fn run_desktop(args: &[String]) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Wispr Local")
-            .with_inner_size([560.0, 740.0])
-            .with_min_inner_size([480.0, 600.0])
+            .with_inner_size([560.0, 668.0])
+            .with_min_inner_size([460.0, 560.0])
             .with_icon(desktop::window_icon()),
         renderer: eframe::Renderer::Glow,
         ..Default::default()

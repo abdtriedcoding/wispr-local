@@ -15,39 +15,47 @@
 
 ## Global Rules
 
-### Color Palette
+### Color Palette — "paper studio" (implemented)
+
+A light page with white cards, one dark instrument panel for the live
+stage, and a single signal orange. Replaces the earlier blue/teal scheme.
 
 | Role | Hex | CSS Variable |
 |------|-----|--------------|
-| Primary | `#2563EB` | `--color-primary` |
-| On Primary | `#FFFFFF` | `--color-on-primary` |
-| Secondary | `#0891B2` | `--color-secondary` |
-| On Secondary | `#000000` | `--color-on-secondary` |
-| Accent/CTA | `#EA580C` | `--color-accent` |
-| On Accent/CTA | `#000000` | `--color-on-accent` |
-| Background | `#F8FAFC` | `--color-background` |
-| Foreground | `#0F172A` | `--color-foreground` |
-| Card | `#FFFFFF` | `--color-card` |
-| Card Foreground | `#0F172A` | `--color-card-foreground` |
-| Muted | `#F1F5FD` | `--color-muted` |
-| Muted Foreground | `#475569` | `--color-muted-foreground` |
-| Border | `#E4ECFC` | `--color-border` |
-| Destructive | `#DC2626` | `--color-destructive` |
-| On Destructive | `#FFFFFF` | `--color-on-destructive` |
-| Ring | `#2563EB` | `--color-ring` |
+| Page background | `#E9EDF0` | `--page` |
+| Card | `#FFFFFF` | `--panel` |
+| Card hover | `#F2F5F8` | `--panel-2` |
+| Foreground (ink) | `#131A21` | `--paper` |
+| Muted foreground | `#4A5E71` | `--muted` |
+| Faint foreground | `#647686` | `--faint` |
+| Border | `#CDD6DE` | `--line` |
+| Stage panel (dark) | `#151D26` | `--stage` |
+| Stage raised | `#202B37` | `--stage-2` |
+| Stage border | `#2B3947` | `--stage-line` |
+| Stage text | `#EDF3F8` | `--stage-text` |
+| Stage muted | `#9DB4C8` | `--stage-muted` |
+| Signal (record/live) | `#F04E14` | `--signal` |
+| Signal on dark | `#FF7A3D` | `--signal-d` |
+| Working amber (dark) | `#F5B544` | `--amber-d` |
+| Done green (dark) | `#4CC38A` | `--green-d` |
+| Ready green (light) | `#14824A` | `--sage` |
+| Error red (dark) | `#FF7A6B` | — |
 
-**Color Notes:** Global blue + teal + accent orange
+**Color Notes:** Cool paper page; dark stage/widget/toast panels; international
+orange is the only accent. Every text color clears 4.5:1 on its surface.
 
 ### Typography
 
-- **Heading Font:** Inter
-- **Body Font:** Inter
-- **Mood:** dark, cinematic, technical, precision, clean, premium, developer, professional, high-end utility
-- **Google Fonts:** [Inter + Inter](https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap)
+- **Heading Font:** Bahnschrift (system font — the app is fully offline, no webfonts)
+- **Body Font:** "Segoe UI"
+- **Mono Font:** Consolas (timer, specs, footer meta)
+- **Mood:** paper-and-instrument studio — a light transcript page with one dark recording panel; technical, calm, precise
 
-**CSS Import:**
+**CSS Fonts (offline — system stack only, no imports):**
 ```css
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
+--display: Bahnschrift, "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+--body: "Segoe UI", system-ui, -apple-system, sans-serif;
+--mono: Consolas, "Cascadia Mono", ui-monospace, monospace;
 ```
 
 ### Spacing Variables
@@ -167,13 +175,13 @@
 
 ## Style Guidelines
 
-**Style:** Flat Design
+**Style:** Paper studio (flat, value-tiered surfaces) — implemented in `app/src/desktop/ui.rs` (`theme` module) and `app/src/web/index.html` (`:root`)
 
-**Keywords:** 2D, minimalist, bold colors, no shadows, clean lines, simple shapes, typography-focused, modern, icon-heavy
+**Keywords:** flat surfaces with clear value steps, hairline borders, one dark instrument panel on a light page, single signal color, drawn line icons (no emoji), waveform as the hero element
 
-**Best For:** Web apps, mobile apps, cross-platform, startup MVPs, user-friendly, SaaS, dashboards, corporate
+**Best For:** Desktop utility apps, dictation/voice tools, tray companions
 
-**Key Effects:** No gradients/shadows, simple hover (color/opacity shift), fast loading, clean transitions (150-200ms ease), minimal icons
+**Key Effects:** No drop shadows in the native UI (value contrast does the separation); hover lifts via fill shifts; state changes animate over 120–200ms; the waveform changes color/height with recording state
 
 ### Page Pattern
 
