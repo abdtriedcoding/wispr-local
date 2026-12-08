@@ -10,9 +10,9 @@ Speech is transcribed locally with Whisper (via whisper.cpp). Nothing leaves the
 
 ## Overview
 
-![Wispr Local — app overview](docs/overview.mp4)
+[![Wispr Local — app overview](docs/overview-poster.jpg)](docs/overview.mp4)
 
-A walkthrough of the app: dictating with `Ctrl+Alt`, the floating widget, and the dashboard. ([Download the video](docs/overview.mp4) if the player doesn't load.)
+A short walkthrough: dictating with the floating widget straight into another app. Click the poster to play the video (or [download it](docs/overview.mp4)).
 
 | Floating widget | Recording |
 |---|---|
