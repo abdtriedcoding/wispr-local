@@ -8,6 +8,12 @@
 A private, offline, subscription-free dictation app for Windows, inspired by Wispr Flow.
 Speech is transcribed locally with Whisper (via whisper.cpp). Nothing leaves the machine.
 
+## Overview
+
+![Wispr Local — app overview](docs/overview.mp4)
+
+A walkthrough of the app: dictating with `Ctrl+Alt`, the floating widget, and the dashboard. ([Download the video](docs/overview.mp4) if the player doesn't load.)
+
 | Floating widget | Recording |
 |---|---|
 | ![Widget](docs/widget.png) | ![Recording](docs/widget-recording.png) |
