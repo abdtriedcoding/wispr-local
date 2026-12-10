@@ -301,7 +301,11 @@ HOTKEY:
   active window.
 
 ENVIRONMENT:
-  WISPR_MODEL  Default model path (overridden by --model)."#
+  WISPR_MODEL       Default model path (overridden by --model).
+  WISPR_LANG        Transcription language (default: "en" for .en models,
+                    auto-detect for multilingual models; "auto" forces detection).
+  WISPR_DICTIONARY  Personal dictionary JSON path (default:
+                    %APPDATA%\wispr-local\dictionary.json)."#
     );
 }
 

@@ -143,6 +143,21 @@ Set `WISPR_MODEL` to change the default model path. Without it, the app looks
 for `models\ggml-base.en.bin` relative to the current directory, then next to
 the exe (`models\` under the repo root when launched via the shortcut).
 
+Transcription language follows the model: `.en.` models are pinned to
+English, multilingual models (e.g. `ggml-base.bin`) auto-detect the language.
+`WISPR_LANG` overrides this (`WISPR_LANG=auto` forces detection).
+
+**Personal dictionary** — create `%APPDATA%\wispr-local\dictionary.json` to
+fix spellings Whisper gets wrong (names, products). Both shapes work,
+matching is case-insensitive and whole-word, and your spelling wins:
+
+```json
+{ "wisper": "Wispr", "open code": "OpenCode" }
+```
+
+(or `[{"from": "wisper", "to": "Wispr"}]`). `WISPR_DICTIONARY` points at a
+different file. A missing or malformed file just means "no dictionary".
+
 ### Web UI
 
 `wispr-local serve` runs a local-only web UI at `http://127.0.0.1:7878`:
