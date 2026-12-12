@@ -31,6 +31,13 @@ pub enum HotkeyEvent {
     Toggle,
 }
 
+/// Commands to the live-caption preview thread (Parakeet streaming takes).
+enum LiveCmd {
+    Stop,
+    Cancel,
+}
+
+
 pub struct TranscribeOutcome {
     pub result: anyhow::Result<String>,
     pub elapsed: f32,
@@ -51,6 +58,12 @@ pub struct DesktopApp {
 
     pub status: Status,
     recorder: Option<Recorder>,
+    /// Live-caption (streaming) take plumbing; `Some` only while a
+    /// Parakeet-streamed recording is running. See `start_live_preview`.
+    live_cmd: Option<Sender<LiveCmd>>,
+    live_prev: Option<Receiver<String>>,
+    /// Latest live transcript preview (dashboard stage while recording).
+    pub preview_text: String,
     recording_started: Option<Instant>,
     insert_on_result: bool,
     target_window: Option<isize>,
@@ -61,12 +74,18 @@ pub struct DesktopApp {
     pub toast: Option<(String, Instant)>,
     pub error: Option<String>,
 
+    /// Kept for the preview thread, which must request a repaint after
+    /// sending its outcome (egui idles otherwise and never polls it).
+    egui_ctx: egui::Context,
     hotkey_rx: Receiver<HotkeyEvent>,
     result_rx: Receiver<TranscribeOutcome>,
     result_tx: Sender<TranscribeOutcome>,
 
     widget: Arc<Mutex<WidgetState>>,
     widget_pos: Arc<Mutex<Option<egui::Pos2>>>,
+    /// The widget viewport's size/position are only placed once; after that
+    /// the widget resizes itself centre-anchored (see ui::widget).
+    widget_placed: bool,
 
     _tray: Option<TrayIcon>,
     open_id: MenuId,
@@ -112,6 +131,9 @@ impl DesktopApp {
             devices: crate::audio::input_device_names(),
             status: Status::Idle,
             recorder: None,
+            live_cmd: None,
+            live_prev: None,
+            preview_text: String::new(),
             recording_started: None,
             insert_on_result: false,
             target_window: None,
@@ -120,6 +142,7 @@ impl DesktopApp {
             history: load_history(),
             toast: None,
             error: None,
+            egui_ctx: cc.egui_ctx.clone(),
             hotkey_rx,
             result_rx,
             result_tx,
@@ -127,10 +150,15 @@ impl DesktopApp {
             widget_pos: {
                 let shared = Arc::new(Mutex::new(load_widget_pos()));
                 let saver = Arc::clone(&shared);
-                let ppp = cc.egui_ctx.pixels_per_point();
-                std::thread::spawn(move || position_saver(saver, ppp));
+                // Query pixels-per-point fresh on every poll: a value
+                // captured once at startup can be stale (the creation
+                // context may not know the real DPI yet), which made the
+                // saved widget position drift between restarts.
+                let saver_ctx = cc.egui_ctx.clone();
+                std::thread::spawn(move || position_saver(saver, saver_ctx));
                 shared
             },
+            widget_placed: false,
             _tray: Some(tray),
             open_id: open_item.id().clone(),
             toggle_id: toggle_item.id().clone(),
@@ -162,6 +190,8 @@ impl DesktopApp {
                 let mut widget = self.widget.lock().unwrap();
                 widget.phase = WidgetPhase::Recording;
                 widget.started = Some(Instant::now());
+                drop(widget);
+                self.start_live_preview(insert);
             }
             Err(err) => {
                 self.error = Some(format!("{err:#}"));
@@ -172,7 +202,135 @@ impl DesktopApp {
         }
     }
 
+    /// Spawn the live-caption thread for this take (streaming Parakeet
+    /// engine only): it snapshots the mic buffer as it fills, feeds a
+    /// streaming session so the transcript accrues on screen *while*
+    /// speaking, and on Stop finalizes into the normal outcome channel —
+    /// the same paste/history handling as a batch transcription. A stream
+    /// failure falls back to batch `transcribe` on the audio so far, so a
+    /// take is never lost because captioning hiccuped.
+    fn start_live_preview(&mut self, insert: bool) {
+        self.preview_text.clear();
+        let Some(recorder) = &self.recorder else {
+            return;
+        };
+        if !self.transcriber.supports_streaming() {
+            return;
+        }
+        let buffer = recorder.buffer_handle();
+        let (rate, channels) = recorder.format();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<LiveCmd>();
+        let (prev_tx, prev_rx) = mpsc::channel::<String>();
+        self.live_cmd = Some(cmd_tx);
+        self.live_prev = Some(prev_rx);
+        let transcriber = Arc::clone(&self.transcriber);
+        let result_tx = self.result_tx.clone();
+        let repaint_ctx = self.egui_ctx.clone();
+        let target = self.target_window;
+        std::thread::spawn(move || {
+            // The session+stream live inside `with_live` for exactly this
+            // loop (the stream borrows the session), then drop in order.
+            let streamed_outcome = transcriber
+                .with_live(|live| {
+            let mut fed = 0usize;
+            let mut outcome: Option<(Result<String>, f32)> = None;
+            'take: loop {
+                match cmd_rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(LiveCmd::Stop) => {
+                        let started = Instant::now();
+                        let full = crate::audio::snapshot_16k(&buffer, rate, channels);
+                        let streamed = if full.len() > fed {
+                            match live.feed(&full[fed..]) {
+                                Ok(_) => live.finish().ok(),
+                                Err(_e) => None,
+                            }
+                        } else {
+                            live.finish().ok()
+                        };
+                        // Same silence gate as the batch path.
+                        outcome = streamed.map(|text| {
+                            let text = if text.trim().is_empty() || transcriber.has_speech(&full) {
+                                text
+                            } else {
+                                String::new()
+                            };
+                            (Ok(text), started.elapsed().as_secs_f32())
+                        });
+                        break 'take;
+                    }
+                    Ok(LiveCmd::Cancel) => {
+                        let _ = live.discard();
+                        break 'take;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let snap = crate::audio::snapshot_16k(&buffer, rate, channels);
+                        if snap.len() > fed + 1600 {
+                            match live.feed(&snap[fed..]) {
+                                Ok(preview) => {
+                                    fed = snap.len();
+                                    let _ = prev_tx.send(preview);
+                                }
+                                Err(_e) => {
+                                    // No batch here: the stream still holds
+                                    // the model lease. Bail out; the outer
+                                    // fallback transcribes after with_live.
+                                    break 'take;
+                                }
+                            }
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break 'take,
+                }
+            }
+            outcome
+                })
+                .ok()
+                .flatten()
+                .flatten();
+            // Guaranteed outcome: if streaming failed anywhere (creation,
+            // feed, finish), fall back to batch transcription — now safe,
+            // because `with_live` has returned and the stream (and its
+            // model lease) is dropped. The UI must never wait forever.
+            let outcome = streamed_outcome.or_else(|| {
+                let started = Instant::now();
+                let full = crate::audio::snapshot_16k(&buffer, rate, channels);
+                Some((transcriber.transcribe(&full), started.elapsed().as_secs_f32()))
+            });
+            if let Some((result, elapsed)) = outcome {
+                let _ = result_tx.send(TranscribeOutcome {
+                    result,
+                    elapsed,
+                    insert,
+                    target,
+                });
+                // Wake the UI loop so it polls the outcome immediately
+                // (the batch path does the same via ctx.request_repaint).
+                repaint_ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Drain live-caption previews into `preview_text` for the dashboard.
+    fn poll_live(&mut self) {
+        if let Some(rx) = &self.live_prev {
+            while let Ok(preview) = rx.try_recv() {
+                self.preview_text = preview;
+            }
+        }
+    }
+
     pub fn stop_recording(&mut self, ctx: &egui::Context) {
+        // Live-caption take: freeze capture (dropping the Recorder pauses
+        // the stream; the preview thread's buffer clone keeps the audio)
+        // and let the thread feed the tail + finalize off-thread.
+        if let Some(tx) = self.live_cmd.take() {
+            self.recorder = None;
+            self.recording_started = None;
+            self.status = Status::Transcribing;
+            self.widget.lock().unwrap().phase = WidgetPhase::Processing;
+            let _ = tx.send(LiveCmd::Stop);
+            return;
+        }
         let Some(recorder) = self.recorder.take() else {
             return;
         };
@@ -201,6 +359,31 @@ impl DesktopApp {
         }
 
         self.spawn_transcription(samples, ctx);
+    }
+
+    /// Throws the current take away (the ✕ on the recording bar): stops the
+    /// mic, discards the audio, and shrinks the widget back to its pill.
+    pub fn cancel_recording(&mut self) {
+        if self.status != Status::Recording {
+            return;
+        }
+        if let Some(tx) = self.live_cmd.take() {
+            let _ = tx.send(LiveCmd::Cancel);
+        }
+        self.live_prev = None;
+        self.preview_text.clear();
+        if let Some(recorder) = self.recorder.take() {
+            let _ = recorder.stop();
+        }
+        self.recording_started = None;
+        self.status = Status::Idle;
+        self.level = 0.0;
+        self.toast = Some(("Recording discarded".into(), Instant::now()));
+        eprintln!("[wispr] recording discarded");
+        let mut widget = self.widget.lock().unwrap();
+        widget.phase = WidgetPhase::Idle;
+        widget.started = None;
+        widget.level = 0.0;
     }
 
     fn spawn_transcription(&mut self, samples: Vec<f32>, ctx: &egui::Context) {
@@ -252,15 +435,20 @@ impl DesktopApp {
     }
 
     fn poll_widget(&mut self, ctx: &egui::Context) {
-        let (toggle, close) = {
+        let (toggle, cancel, close) = {
             let mut widget = self.widget.lock().unwrap();
             (
                 std::mem::take(&mut widget.toggle_requested),
+                std::mem::take(&mut widget.cancel_requested),
                 std::mem::take(&mut widget.close_requested),
             )
         };
         if close {
             self.quit_app(ctx);
+            return;
+        }
+        if cancel && self.status == Status::Recording {
+            self.cancel_recording();
             return;
         }
         if toggle {
@@ -288,6 +476,9 @@ impl DesktopApp {
 
     fn poll_results(&mut self) {
         while let Ok(outcome) = self.result_rx.try_recv() {
+            // The take is done (batch or live-streamed): stop caption polls.
+            self.live_prev = None;
+            self.preview_text.clear();
             match outcome.result {
                 Ok(text) if !text.trim().is_empty() => {
                     eprintln!("[wispr] transcript ({:.2}s): {text}", outcome.elapsed);
@@ -411,7 +602,7 @@ impl DesktopApp {
     fn draw_widget(&mut self, ctx: &egui::Context) {
         let id = widget_viewport_id();
         let widget = Arc::clone(&self.widget);
-        let size = egui::vec2(ui::WIDGET_SIZE, ui::WIDGET_SIZE);
+        let size = ui::WIDGET_PILL_WINDOW;
         let screen = ctx
             .input(|i| i.viewport().monitor_size)
             .unwrap_or(egui::vec2(1920.0, 1080.0));
@@ -430,18 +621,28 @@ impl DesktopApp {
             }
         };
 
+        // Size/position are placed on the first frame only. Afterwards the
+        // widget resizes itself centre-anchored between pill, mic circle and
+        // recording bar (ui::apply_widget_size); re-sending a fixed builder
+        // size/position every frame would fight those resizes.
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title("Wispr Local widget")
+            .with_decorations(false)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_resizable(false)
+            .with_active(false)
+            // No DWM shadow: the window is mostly transparent padding around
+            // the pill, so a shadow would draw an ugly box around it.
+            .with_has_shadow(false)
+            .with_transparent(true);
+        if !self.widget_placed {
+            builder = builder.with_inner_size(size).with_position(position);
+            self.widget_placed = true;
+        }
         ctx.show_viewport_deferred(
             id,
-            egui::ViewportBuilder::default()
-                .with_title("Wispr Local widget")
-                .with_inner_size(size)
-                .with_position(position)
-                .with_decorations(false)
-                .with_always_on_top()
-                .with_taskbar(false)
-                .with_resizable(false)
-                .with_active(false)
-                .with_transparent(true),
+            builder,
             move |ctx, _class| {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
@@ -469,6 +670,7 @@ impl eframe::App for DesktopApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_hotkey(ctx);
         self.poll_widget(ctx);
+        self.poll_live();
         self.poll_results();
         self.poll_tray(ctx);
         self.tick_levels();
@@ -536,14 +738,20 @@ fn hotkey_watcher(tx: Sender<HotkeyEvent>, ctx: egui::Context) {
 /// Watches the real widget window position and persists it. This runs
 /// independently of the UI frame loop, which the OS pauses during a native
 /// window drag.
-fn position_saver(shared: Arc<Mutex<Option<egui::Pos2>>>, pixels_per_point: f32) {
+fn position_saver(shared: Arc<Mutex<Option<egui::Pos2>>>, ctx: egui::Context) {
     loop {
         std::thread::sleep(Duration::from_millis(700));
-        if let Some(physical) = ui::widget_window_position() {
-            let pos = egui::pos2(
-                physical.x / pixels_per_point,
-                physical.y / pixels_per_point,
+        let pixels_per_point = ctx.pixels_per_point();
+        if let Some((left, top, right, bottom)) = ui::widget_window_physical_rect() {
+            // The window resizes around its centre between pill, mic and
+            // recording bar. Persist the pill's top-left for that centre, so
+            // the widget reopens exactly where it sits now, whatever shape
+            // it happens to be in when the saver runs.
+            let center = egui::pos2(
+                (left + right) / 2.0 / pixels_per_point,
+                (top + bottom) / 2.0 / pixels_per_point,
             );
+            let pos = center - ui::WIDGET_PILL_WINDOW / 2.0;
             let mut current = shared.lock().unwrap();
             let changed = current
                 .map(|known| (known - pos).length() > 1.0)
@@ -565,10 +773,19 @@ fn config_path() -> PathBuf {
 fn load_widget_pos() -> Option<egui::Pos2> {
     let text = std::fs::read_to_string(config_path()).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let arr = value.get("widget_pos")?.as_array()?;
-    let x = arr.first()?.as_f64()? as f32;
-    let y = arr.get(1)?.as_f64()? as f32;
-    Some(egui::pos2(x, y))
+    let read_pos = |key: &str| -> Option<egui::Pos2> {
+        let arr = value.get(key)?.as_array()?;
+        let x = arr.first()?.as_f64()? as f32;
+        let y = arr.get(1)?.as_f64()? as f32;
+        Some(egui::pos2(x, y))
+    };
+    if let Some(pos) = read_pos("widget_pos_v2") {
+        return Some(pos);
+    }
+    // Legacy format: top-left of the old fixed 104pt window. Convert its
+    // centre to the pill window's top-left so the widget stays put.
+    let legacy = read_pos("widget_pos")?;
+    Some(legacy + egui::Vec2::splat(52.0) - ui::WIDGET_PILL_WINDOW / 2.0)
 }
 
 fn save_widget_pos(pos: egui::Pos2) {
@@ -576,7 +793,7 @@ fn save_widget_pos(pos: egui::Pos2) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let value = serde_json::json!({ "widget_pos": [pos.x, pos.y] });
+    let value = serde_json::json!({ "widget_pos_v2": [pos.x, pos.y] });
     let _ = std::fs::write(path, value.to_string());
 }
 

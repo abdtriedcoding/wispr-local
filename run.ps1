@@ -11,5 +11,8 @@ if (-not (Test-Path $exe)) {
     Pop-Location
 }
 Push-Location $root
-& $exe desktop --model (Join-Path $root "models\ggml-base.en.bin")
+# Preferred engine: Parakeet GGUF (transcribe.cpp); fall back to Whisper .bin.
+$model = Join-Path $root "models\parakeet-unified-en-0.6b-Q8_0.gguf"
+if (-not (Test-Path $model)) { $model = Join-Path $root "models\ggml-small.en.bin" }
+& $exe desktop --model $model
 Pop-Location

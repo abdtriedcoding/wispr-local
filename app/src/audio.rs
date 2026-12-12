@@ -75,6 +75,17 @@ impl Recorder {
         })
     }
 
+    /// Handle to the capture buffer, so a background thread can snapshot the
+    /// audio recorded so far (live-caption previews) without owning the stream.
+    pub fn buffer_handle(&self) -> Arc<Mutex<Vec<f32>>> {
+        Arc::clone(&self.buffer)
+    }
+
+    /// (sample_rate, channels) the device is capturing at.
+    pub fn format(&self) -> (u32, u16) {
+        (self.sample_rate, self.channels)
+    }
+
     /// Root-mean-square level of the most recent samples, for VU meters.
     pub fn level(&self) -> f32 {
         let buffer = self.buffer.lock().unwrap();
@@ -104,6 +115,19 @@ impl Recorder {
         let mono = downmix(&raw, channels);
         Ok(resample(&mono, sample_rate, TARGET_RATE))
     }
+}
+
+/// Snapshot a capture buffer as 16 kHz mono samples. The resampler is
+/// stateless over the whole buffer, so prefix snapshots agree with the final
+/// `Recorder::stop` output — callers can feed the delta since the last
+/// snapshot to a streaming transcriber.
+pub fn snapshot_16k(buffer: &Arc<Mutex<Vec<f32>>>, sample_rate: u32, channels: u16) -> Vec<f32> {
+    let raw = buffer.lock().unwrap().clone();
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mono = downmix(&raw, channels);
+    resample(&mono, sample_rate, TARGET_RATE)
 }
 
 pub fn write_wav(path: &Path, samples: &[f32], sample_rate: u32) -> Result<()> {

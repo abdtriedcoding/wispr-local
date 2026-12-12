@@ -14,7 +14,11 @@ use std::{path::{Path, PathBuf}, sync::Arc};
 
 use anyhow::{bail, Context, Result};
 
-const DEFAULT_MODEL: &str = "models/ggml-base.en.bin";
+/// Preferred default: Parakeet GGUF via transcribe.cpp (streaming, ~15x
+/// faster than the Whisper path on CPU — see README "Performance").
+const DEFAULT_MODEL_GGUF: &str = "models/parakeet-unified-en-0.6b-Q8_0.gguf";
+/// Fallback default: whisper.cpp model (any `ggml-*.bin` works via --model).
+const DEFAULT_MODEL: &str = "models/ggml-small.en.bin";
 const DEFAULT_PORT: u16 = 7878;
 
 fn main() -> Result<()> {
@@ -301,7 +305,11 @@ HOTKEY:
   active window.
 
 ENVIRONMENT:
-  WISPR_MODEL       Default model path (overridden by --model).
+  WISPR_MODEL       Default model path (overridden by --model). `.gguf`
+                    models (Parakeet) run on transcribe.cpp with live
+                    captions; `ggml-*.bin` models run the whisper.cpp path.
+  WISPR_VAD         Silero VAD model path for the silence gate (default:
+                    silero-vad-v6.2-F32.gguf next to the ASR model).
   WISPR_LANG        Transcription language (default: "en" for .en models,
                     auto-detect for multilingual models; "auto" forces detection).
   WISPR_DICTIONARY  Personal dictionary JSON path (default:
@@ -313,23 +321,25 @@ fn default_model_path() -> PathBuf {
     if let Ok(path) = std::env::var("WISPR_MODEL") {
         return PathBuf::from(path);
     }
-    let relative = PathBuf::from(DEFAULT_MODEL);
-    if relative.exists() {
-        return relative;
-    }
+    // Preference: Parakeet GGUF first, then the Whisper `.bin` — checked
+    // relative to the working directory, then next to the exe (`models/`
+    // under the repo root when launched via the shortcut), then one level up.
+    let mut candidates = vec![
+        PathBuf::from(DEFAULT_MODEL_GGUF),
+        PathBuf::from(DEFAULT_MODEL),
+    ];
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let beside = dir.join("models").join("ggml-base.en.bin");
-            if beside.exists() {
-                return beside;
-            }
-            let above = dir.join("..").join("models").join("ggml-base.en.bin");
-            if above.exists() {
-                return above;
+            for base in [dir.to_path_buf(), dir.join("..")] {
+                candidates.push(base.join(DEFAULT_MODEL_GGUF));
+                candidates.push(base.join(DEFAULT_MODEL));
             }
         }
     }
-    relative
+    candidates
+        .into_iter()
+        .find(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_MODEL_GGUF))
 }
 
 fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {

@@ -105,19 +105,47 @@ pub struct WidgetState {
     pub level: f32,
     pub started: Option<Instant>,
     pub toggle_requested: bool,
-    /// A native window drag is in flight (the rim was grabbed).
+    /// A manual drag is in flight (the window follows the pointer).
     pub dragging: bool,
-    /// The OS move loop has been asked to start for this drag.
-    pub drag_native: bool,
-    /// When the drag was armed - the move starts a beat later so the close
-    /// target window has time to paint before the event loop freezes.
-    pub drag_armed_at: Option<Instant>,
+    /// Outer top-left when the drag started.
+    pub drag_target_pos: Option<Pos2>,
+    /// Pointer position in monitor space when the drag started. Egui pointer
+    /// coordinates are window-local, so screen space must be reconstructed
+    /// per frame (outer.min + local) - local deltas/totals saturate once the
+    /// window follows the cursor.
+    pub drag_press_screen: Option<Pos2>,
+    pub drag_current_pos: Option<Pos2>,
     /// The widget was dropped on the close target - the app should quit.
     pub close_requested: bool,
+    /// The ✕ button on the recording bar - discard the take.
+    pub cancel_requested: bool,
+    /// Window centre (monitor points) that shape changes grow/shrink around.
+    pub anchor_center: Option<Pos2>,
+    /// Last window size/position sent via viewport commands.
+    pub last_sent_size: Option<Vec2>,
+    pub last_sent_pos: Option<Pos2>,
+    /// Shape kind at the last anchor: 0 pill, 1 mic circle, 2 recording bar.
+    pub last_size_kind: u8,
+    pub was_dragging: bool,
+    /// Hover hysteresis latch: entered over the pill, only released when the
+    /// pointer leaves a zone that fully contains both pill and mic shapes.
+    /// (Without it, a cursor near the pill's wide ends expands the widget,
+    /// the narrower mic window shrinks out from under the cursor, and the
+    /// widget strobes pill↔mic forever.)
+    pub hover_active: bool,
 }
 
-/// Edge of the floating widget window, in points.
-pub const WIDGET_SIZE: f32 = 104.0;
+/// Floating widget window sizes (points), per shape. The window itself
+/// resizes centre-anchored so the idle pill never blocks clicks meant for
+/// the apps underneath it. Each size includes a little padding for the
+/// shadow/glow around the painted shape.
+pub const WIDGET_PILL_WINDOW: Vec2 = Vec2::new(60.0, 24.0);
+pub const WIDGET_MIC_WINDOW: Vec2 = Vec2::new(44.0, 44.0);
+pub const WIDGET_BAR_WINDOW: Vec2 = Vec2::new(200.0, 48.0);
+/// Painted shapes, centred in their windows.
+pub const WIDGET_PILL_RECT: Vec2 = Vec2::new(52.0, 16.0);
+pub const WIDGET_BAR_RECT: Vec2 = Vec2::new(196.0, 44.0);
+pub const WIDGET_MIC_DIAMETER: f32 = 40.0;
 
 fn install_font(
     fonts: &mut egui::FontDefinitions,
@@ -338,6 +366,10 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
+fn lerp_vec2(a: Vec2, b: Vec2, t: f32) -> Vec2 {
+    a + (b - a) * t.clamp(0.0, 1.0)
+}
+
 fn ease_out_cubic(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(3)
@@ -528,28 +560,44 @@ fn copy_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32, b
     painter.rect_stroke(front, CornerRadius::same(3), stroke, StrokeKind::Middle);
 }
 
-/// A small five-bar voice wave that breathes with the mic level.
+/// A row of voice bars filling `rect`, breathing with the mic level. The
+/// middle bars run taller so the wave reads as one gesture, not a metronome.
 fn wave_bars(
     painter: &egui::Painter,
-    center: Pos2,
-    radius: f32,
+    rect: Rect,
     time: f32,
     level: f32,
     strength: f32,
 ) {
-    let bars = 5;
+    let bars = ((rect.width() / 11.0) as usize).clamp(5, 15);
     let bar_w = 3.0;
-    let gap = 4.5;
+    let gap = if bars > 1 {
+        (rect.width() - bars as f32 * bar_w) / (bars as f32 - 1.0)
+    } else {
+        0.0
+    };
     let total = bars as f32 * bar_w + (bars as f32 - 1.0) * gap;
+    let x0 = rect.center().x - total / 2.0;
     let live = (level * 6.0).clamp(0.0, 1.0);
+    let color = lerp_color(theme::AMBER_D, theme::SIGNAL_D, live);
     for i in 0..bars {
         let wobble = (time * 5.0 - i as f32 * 0.9).sin() * 0.5 + 0.5;
-        let height = (radius * (0.22 + 0.34 * live) * (0.30 + 0.70 * wobble)).max(3.0);
-        let x = center.x - total / 2.0 + i as f32 * (bar_w + gap) + bar_w / 2.0;
+        let phase = if bars > 1 {
+            i as f32 / (bars as f32 - 1.0)
+        } else {
+            0.5
+        };
+        let center_bias = 1.0 - (phase - 0.5).abs() * 0.6;
+        let height = (rect.height()
+            * (0.28 + 0.52 * live)
+            * (0.35 + 0.65 * wobble)
+            * center_bias)
+            .clamp(3.0, rect.height());
+        let x = x0 + i as f32 * (bar_w + gap) + bar_w / 2.0;
         painter.rect_filled(
-            Rect::from_center_size(egui::pos2(x, center.y), Vec2::new(bar_w, height)),
+            Rect::from_center_size(egui::pos2(x, rect.center().y), Vec2::new(bar_w, height)),
             CornerRadius::same(2),
-            theme::SIGNAL_D.gamma_multiply(strength),
+            color.gamma_multiply(strength),
         );
     }
 }
@@ -945,13 +993,22 @@ fn stage(ui: &mut Ui, app: &mut DesktopApp) {
             "Ready to listen".to_owned(),
             display(27.0),
             theme::STAGE_TEXT,
-            "Tap Ctrl+Alt anywhere, or press the button below.",
+            "Tap Ctrl+Alt anywhere, or press the button below.".to_owned(),
         ),
         Status::Recording => (
             format_timer(seconds),
             mono(27.0),
             theme::SIGNAL_D,
-            "Listening — tap Ctrl+Alt or the button to stop.",
+            // Live captions (streaming Parakeet): show the newest words in
+            // place of the hint while they arrive. Tail-capped so long
+            // dictation stays inside the fixed stage box.
+            if app.preview_text.trim().is_empty() {
+                "Listening — tap Ctrl+Alt or the button to stop.".to_owned()
+            } else {
+                let text = app.preview_text.trim();
+                let skip = text.chars().count().saturating_sub(160);
+                text.chars().skip(skip).collect()
+            },
         ),
         Status::Transcribing => {
             let dots = 1 + (time * 2.4) as usize % 4;
@@ -959,7 +1016,7 @@ fn stage(ui: &mut Ui, app: &mut DesktopApp) {
                 format!("Working{}", ".".repeat(dots)),
                 display(27.0),
                 theme::AMBER_D,
-                "Turning speech into text on this device.",
+                "Turning speech into text on this device.".to_owned(),
             )
         }
     };
@@ -1554,7 +1611,17 @@ fn drop_overlay(ctx: &egui::Context) {
 // Floating widget
 // ---------------------------------------------------------------------------
 
-/// The floating, draggable dictation widget.
+/// The floating dictation widget.
+///
+/// Idle it is just a small pill. Hovering the pill grows it into a small
+/// mic button; clicking the mic starts recording and grows it into a bar:
+/// [✕] [live wave] [✓] — ✕ discards the take, ✓ transcribes it. While
+/// transcribing the bar shows a spinner, then flashes a check and shrinks
+/// back to the pill. The window itself resizes (centre-anchored) to fit
+/// each shape, so the idle pill never blocks clicks for other apps.
+///
+/// Dragging still works from anywhere that is not a button; dropping the
+/// widget on the close target at the bottom of the screen quits the app.
 pub fn widget(ui: &mut Ui, state: &Arc<Mutex<WidgetState>>) {
     let (phase, level, elapsed, dragging) = {
         let state = state.lock().unwrap();
@@ -1584,187 +1651,466 @@ pub fn widget(ui: &mut Ui, state: &Arc<Mutex<WidgetState>>) {
         }
     }
 
-    // The rim drags the window; the centre button is a pure click target, so a
-    // tap can never be swallowed by a window drag.
-    let drag = ui.interact(full, egui::Id::unique("widget-drag"), Sense::drag());
-    let base = (full.width().min(full.height()) - 14.0).max(64.0);
-    let disc_rect = Rect::from_center_size(center, Vec2::splat(base * 0.66));
-    let pointer_over_disc = ui
-        .input(|i| i.pointer.interact_pos())
-        .map(|pos| disc_rect.contains(pos))
-        .unwrap_or(false);
-    if drag.drag_started() && !pointer_over_disc {
-        let mut widget = state.lock().unwrap();
-        if !widget.dragging {
-            widget.dragging = true;
-            widget.drag_native = false;
-            widget.drag_armed_at = Some(Instant::now());
-        }
-    }
+    // Install the shadow-removing subclass from this (window-owning) thread.
+    suppress_window_shadow("Wispr Local widget");
 
-    // Drag-to-close. The OS move loop can freeze this viewport's frame loop
-    // while the window is dragged, so the target window is created and painted
-    // *before* the native move starts, and the drop is judged from the window's
-    // real position once the button comes back up.
-    let dragging = dragging || state.lock().unwrap().dragging;
-    if dragging {
-        let target = close_target_rect(&ctx);
-        let widget_rect = widget_window_rect(&ctx);
-        let hot = widget_rect
-            .map(|rect| close_hit(target, rect))
-            .unwrap_or(false);
-        show_close_target(&ctx, target, hot);
-
-        // The OS move loop swallows the button-up, so egui's pointer state can
-        // stay stale after a native drag; the real button state settles it,
-        // once the gesture has had a moment to settle.
-        let egui_down = ui.input(|i| i.pointer.any_down());
-        let settled = state
-            .lock()
-            .unwrap()
-            .drag_armed_at
-            .map(|at| at.elapsed().as_millis() > 150)
-            .unwrap_or(true);
-        let button_held = egui_down && (left_button_down() || !settled);
-        if !button_held || drag.drag_stopped() {
-            let native = state.lock().unwrap().drag_native;
-            if hot && native {
-                state.lock().unwrap().close_requested = true;
-                ctx.request_repaint_of(egui::ViewportId::ROOT);
-            }
-            let mut widget = state.lock().unwrap();
-            widget.dragging = false;
-            widget.drag_native = false;
-            widget.drag_armed_at = None;
-        } else {
-            // Give the target window a beat to paint itself before the OS
-            // move loop freezes the event loop.
-            let ready = {
-                let widget = state.lock().unwrap();
-                !widget.drag_native
-                    && widget
-                        .drag_armed_at
-                        .map(|at| at.elapsed().as_millis() >= 40)
-                        .unwrap_or(true)
-            };
-            if ready {
-                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                state.lock().unwrap().drag_native = true;
-            }
-        }
-    }
-    let mic = ui.interact(disc_rect, egui::Id::unique("widget-mic"), Sense::click());
-
-    let hover = ctx.animate_bool_with_time(egui::Id::unique("widget-hover"), mic.hovered(), 0.16);
-    let press = ctx.animate_bool_with_time(
-        egui::Id::unique("widget-press"),
-        mic.is_pointer_button_down_on(),
-        0.08,
+    // --- Shape factors ----------------------------------------------------
+    // hover_t: pill -> mic circle (also drives the done/error circle).
+    // rec_t:   mic circle -> recording bar.
+    let pointer = ui.input(|i| i.pointer.interact_pos());
+    // Hover hysteresis: latch on when the pointer enters the (pill-sized)
+    // window, release only when it leaves a zone covering BOTH shapes. The
+    // pill window is wider than the mic window, so a plain over-window test
+    // would oscillate at the pill's left/right ends.
+    let expanded_zone = Rect::from_center_size(
+        center,
+        Vec2::new(
+            WIDGET_PILL_WINDOW.x.max(WIDGET_MIC_WINDOW.x),
+            WIDGET_PILL_WINDOW.y.max(WIDGET_MIC_WINDOW.y),
+        ),
     );
-    let rec = ctx.animate_bool_with_time(
+    let hover_active = {
+        let mut active = state.lock().unwrap().hover_active;
+        if phase != WidgetPhase::Idle {
+            active = false;
+        } else if active {
+            active = pointer.map(|pos| expanded_zone.contains(pos)).unwrap_or(false);
+        } else {
+            active = pointer
+                .map(|pos| full.shrink(3.0).contains(pos))
+                .unwrap_or(false);
+        }
+        state.lock().unwrap().hover_active = active;
+        active
+    };
+    let hover_target = hover_active
+        || matches!(phase, WidgetPhase::Done | WidgetPhase::Error);
+    let hover_t = ctx.animate_bool_with_time(egui::Id::unique("widget-hover"), hover_target, 0.16);
+    let rec_t = ctx.animate_bool_with_time(
         egui::Id::unique("widget-rec"),
-        phase == WidgetPhase::Recording,
+        matches!(phase, WidgetPhase::Recording | WidgetPhase::Processing),
         0.20,
     );
-    let proc = ctx.animate_bool_with_time(
-        egui::Id::unique("widget-proc"),
-        phase == WidgetPhase::Processing,
-        0.22,
-    );
-    let done = ctx.animate_bool_with_time(
+    let done_t = ctx.animate_bool_with_time(
         egui::Id::unique("widget-done"),
         phase == WidgetPhase::Done,
         0.18,
     );
-    let err = ctx.animate_bool_with_time(
+    let err_t = ctx.animate_bool_with_time(
         egui::Id::unique("widget-err"),
         phase == WidgetPhase::Error,
         0.18,
     );
+    let e_hover = ease_out_cubic(hover_t);
+    let e_rec = ease_out_cubic(rec_t);
+    // During a drag the widget stays in its pill shape: no hover morph
+    // mid-drag (the window is frozen at pill size for the whole gesture).
+    let e_hover = if dragging { 0.0 } else { e_hover };
 
-    let scale = 1.0 + hover * 0.025 - press * 0.05;
-    let radius = base * scale * 0.5;
-    let painter = ui.painter().clone();
+    let content_size = lerp_vec2(
+        lerp_vec2(WIDGET_PILL_RECT, Vec2::splat(WIDGET_MIC_DIAMETER), e_hover),
+        WIDGET_BAR_RECT,
+        e_rec,
+    );
+    let desired_size = lerp_vec2(
+        lerp_vec2(WIDGET_PILL_WINDOW, WIDGET_MIC_WINDOW, e_hover),
+        WIDGET_BAR_WINDOW,
+        e_rec,
+    );
+    let content_rect = Rect::from_center_size(center, content_size);
+    let corner = CornerRadius::same((content_size.y / 2.0) as u8);
 
-    radial_glow(
-        &painter,
+    // Action hit rects for the current shape.
+    let mic_hit = Rect::from_center_size(
         center,
-        radius * 1.45,
-        Color32::from_rgba_unmultiplied(240, 78, 20, (24.0 * rec) as u8),
+        Vec2::new(
+            56.0 + (44.0 - 56.0) * e_hover,
+            20.0 + (44.0 - 20.0) * e_hover,
+        ),
+    );
+    let btn_d = 32.0 * (0.6 + 0.4 * e_rec);
+    let cancel_center = egui::pos2(content_rect.left() + 6.0 + btn_d / 2.0, center.y);
+    let confirm_center = egui::pos2(content_rect.right() - 6.0 - btn_d / 2.0, center.y);
+    let cancel_rect = Rect::from_center_size(cancel_center, Vec2::splat(btn_d));
+    let confirm_rect = Rect::from_center_size(confirm_center, Vec2::splat(btn_d));
+    let buttons_live = phase == WidgetPhase::Recording && rec_t > 0.6;
+    // Dragging arms from anywhere except the ✕/✓ buttons. The mic/pill do
+    // not suppress it: egui's drag threshold means a clean click (press and
+    // release without moving) still clicks the mic, while press-and-move
+    // drags the window — which is how the pill gets repositioned.
+    let pointer_over_button = buttons_live
+        && pointer
+            .map(|pos| cancel_rect.contains(pos) || confirm_rect.contains(pos))
+            .unwrap_or(false);
+
+    // --- Dragging + mic tap ----------------------------------------------
+    // One combined widget over the whole window: a tap clicks the mic, a
+    // press-and-move drags. (Separate click/drag widgets stacked would make
+    // the topmost win the press, so centre-presses could never drag.)
+    let drag = ui.interact(full, egui::Id::unique("widget-drag"), Sense::click_and_drag());
+    if drag.drag_started() && !pointer_over_button {
+        let mut st = state.lock().unwrap();
+        st.dragging = true;
+        // Shrink to the pill for the drag itself (idle shapes only): a
+        // steady small handle instead of a hover-morphing mic circle that
+        // would overlap the drop target in a muddle.
+        if phase == WidgetPhase::Idle {
+            if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
+                let monitor = ctx.input(|i| i.viewport().monitor_size);
+                let mut pos = rect.center() - WIDGET_PILL_WINDOW / 2.0;
+                if let Some(monitor) = monitor {
+                    pos.x = pos.x.clamp(0.0, (monitor.x - WIDGET_PILL_WINDOW.x).max(0.0));
+                    pos.y = pos.y.clamp(0.0, (monitor.y - WIDGET_PILL_WINDOW.y).max(0.0));
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(WIDGET_PILL_WINDOW));
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+                st.drag_target_pos = Some(pos);
+                st.drag_current_pos = Some(pos);
+                st.drag_press_screen = pointer.map(|p| rect.min + p.to_vec2());
+            }
+        }
+    }
+
+    // Dragging moves the window manually (OuterPosition per frame) instead
+    // of the native StartDrag move loop: that loop is modal and freezes
+    // every viewport, so the close target could never repaint or turn red
+    // while you drag over it. Manual dragging keeps both windows live, the
+    // target tracks the widget in real time, and the drop is judged live.
+    let dragging = dragging || state.lock().unwrap().dragging;
+    if dragging {
+        let target = close_target_rect(&ctx);
+        let outer = ctx.input(|i| i.viewport().outer_rect);
+        let monitor = ctx.input(|i| i.viewport().monitor_size);
+        let win_size = outer.map(|rect| rect.size()).unwrap_or(desired_size);
+        let mut st = state.lock().unwrap();
+        if st.drag_target_pos.is_none() {
+            st.drag_target_pos = outer.map(|rect| rect.min);
+            st.drag_current_pos = st.drag_target_pos;
+            st.drag_press_screen = match (outer, pointer) {
+                (Some(rect), Some(local)) => Some(rect.min + local.to_vec2()),
+                _ => None,
+            };
+        }
+        if drag.dragged() {
+            if let (Some(start), Some(press_screen), Some(rect), Some(local)) = (
+                st.drag_target_pos,
+                st.drag_press_screen,
+                outer,
+                pointer,
+            ) {
+                // Pointer in monitor space: window-local pos plus the
+                // window's current outer top-left (same frame's input, so
+                // the pair is consistent even as the window moves).
+                let screen_now = rect.min + local.to_vec2();
+                let mut next = start + (screen_now - press_screen);
+                if let Some(monitor) = monitor {
+                    next.x = next.x.clamp(0.0, (monitor.x - win_size.x).max(0.0));
+                    next.y = next.y.clamp(0.0, (monitor.y - win_size.y).max(0.0));
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(next));
+                st.drag_current_pos = Some(next);
+            }
+        }
+        let win_rect = st
+            .drag_current_pos
+            .map(|pos| Rect::from_min_size(pos, win_size));
+        let hot = win_rect.map(|rect| close_hit(target, rect)).unwrap_or(false);
+        drop(st);
+        show_close_target(&ctx, target, hot);
+        if drag.drag_stopped() {
+            if hot {
+                state.lock().unwrap().close_requested = true;
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            let mut st = state.lock().unwrap();
+            st.dragging = false;
+            st.drag_target_pos = None;
+            st.drag_press_screen = None;
+            st.drag_current_pos = None;
+        }
+    }
+
+    // --- Resize the window to the current shape (centre-anchored) -------
+    let kind: u8 = if matches!(
+        phase,
+        WidgetPhase::Recording | WidgetPhase::Processing
+    ) {
+        2
+    } else if hover_target {
+        1
+    } else {
+        0
+    };
+    apply_widget_size(&ctx, state, desired_size, kind, dragging);
+
+    // --- Buttons ---------------------------------------------------------
+    let mic_hovered = phase == WidgetPhase::Idle
+        && pointer.map(|pos| mic_hit.contains(pos)).unwrap_or(false);
+    let cancel_resp = if buttons_live {
+        Some(ui.interact(
+            cancel_rect,
+            egui::Id::unique("widget-cancel"),
+            Sense::click(),
+        ))
+    } else {
+        None
+    };
+    let confirm_resp = if buttons_live {
+        Some(ui.interact(
+            confirm_rect,
+            egui::Id::unique("widget-confirm"),
+            Sense::click(),
+        ))
+    } else {
+        None
+    };
+    let cancel_hover = ctx.animate_bool_with_time(
+        egui::Id::unique("widget-cancel-hover"),
+        cancel_resp.as_ref().map(|r| r.hovered()).unwrap_or(false),
+        0.12,
+    );
+    let confirm_hover = ctx.animate_bool_with_time(
+        egui::Id::unique("widget-confirm-hover"),
+        confirm_resp.as_ref().map(|r| r.hovered()).unwrap_or(false),
+        0.12,
     );
 
-    // One dark disc — the same instrument panel as the dashboard stage.
-    painter.circle_filled(center, radius, theme::STAGE);
-    painter.circle_stroke(
-        center,
-        radius - 0.5,
+    // --- Paint ------------------------------------------------------------
+    let painter = ui.painter().clone();
+
+    // Soft shadow under the shape.
+    painter.rect_filled(
+        content_rect.translate(Vec2::new(0.0, 2.0)),
+        corner,
+        Color32::from_black_alpha(64),
+    );
+    if rec_t > 0.01 {
+        radial_glow(
+            &painter,
+            center,
+            content_rect.width() * 0.55,
+            Color32::from_rgba_unmultiplied(240, 78, 20, (20.0 * rec_t) as u8),
+        );
+    }
+    painter.rect_filled(content_rect, corner, theme::STAGE);
+    painter.rect_stroke(
+        content_rect.shrink(0.5),
+        corner,
         Stroke::new(
             1.0,
             lerp_color(
                 theme::STAGE_LINE,
                 theme::SIGNAL_D,
-                (rec * 0.8 + if dragging { 0.35 } else { 0.0 }).min(1.0),
+                (rec_t * 0.85 + if dragging { 0.3 } else { 0.0 }).min(1.0),
             ),
         ),
-    );
-    // Faint inner ring, like a machined bezel.
-    painter.circle_stroke(
-        center,
-        radius - 7.0,
-        Stroke::new(1.0, theme::STAGE_LINE.gamma_multiply(0.45)),
-    );
-    painter.circle_stroke(
-        center,
-        radius + 3.0,
-        Stroke::new(1.0, theme::SIGNAL_D.gamma_multiply(hover * 0.35)),
+        StrokeKind::Inside,
     );
 
-    if rec > 0.01 {
+    // Expanding pulse outline while recording.
+    if rec_t > 0.01 && phase == WidgetPhase::Recording {
         let pulse = (time * 1.25).fract();
-        // Keep the expanding ring inside the widget window (half of
-        // WIDGET_SIZE is 52pt; the disc radius is ~45pt).
-        painter.circle_stroke(
-            center,
-            radius + 1.5 + pulse * 4.5,
-            Stroke::new(1.4, theme::SIGNAL_D.gamma_multiply((1.0 - pulse) * 0.50 * rec)),
+        let grow = 1.0 + pulse * 2.5;
+        painter.rect_stroke(
+            content_rect.expand(grow),
+            CornerRadius::same((content_size.y / 2.0 + grow) as u8),
+            Stroke::new(
+                1.4,
+                theme::SIGNAL_D.gamma_multiply((1.0 - pulse) * 0.45 * rec_t),
+            ),
+            StrokeKind::Middle,
         );
     }
 
-    if proc > 0.01 {
-        spinner_arc(&painter, center, radius * 0.42, time, theme::AMBER_D.gamma_multiply(proc));
+    // Idle pill dot, fading out as the shape grows into the mic circle.
+    let dot_alpha = (1.0 - e_hover) * (1.0 - e_rec);
+    if dot_alpha > 0.01 {
+        painter.circle_filled(
+            center,
+            3.0,
+            theme::SIGNAL_D.gamma_multiply(dot_alpha * 0.9),
+        );
     }
-    if rec > 0.01 {
-        // A live wave so it is obvious the voice is being captured.
-        wave_bars(&painter, center, radius, time, level, rec);
+    // Mic icon while growing into / sitting in the hover circle.
+    let mic_alpha = e_hover * (1.0 - e_rec);
+    if mic_alpha > 0.01 {
+        let size = 14.0 + (24.0 - 14.0) * e_hover;
+        mic_icon(
+            &painter,
+            center,
+            size,
+            theme::STAGE_TEXT.gamma_multiply(mic_alpha),
+        );
     }
-    if rec < 0.99 && proc < 0.99 && done < 0.01 && err < 0.01 {
-        mic_icon(&painter, center, radius * 1.05, theme::STAGE_TEXT.gamma_multiply(1.0 - rec));
+
+    // Recording bar contents: [✕] [wave] [✓]. Processing keeps the bar,
+    // dims the buttons and spins where the wave was.
+    if rec_t > 0.01 {
+        let processing = phase == WidgetPhase::Processing;
+        let btn_alpha = rec_t * if processing { 0.35 } else { 1.0 };
+
+        let cancel_fill = lerp_color(
+            theme::STAGE_2,
+            Color32::from_rgb(80, 38, 32),
+            cancel_hover,
+        );
+        painter.circle_filled(
+            cancel_center,
+            btn_d / 2.0,
+            cancel_fill.gamma_multiply(btn_alpha),
+        );
+        cross_icon(
+            &painter,
+            cancel_center,
+            12.0,
+            theme::RED_D.gamma_multiply(btn_alpha * (0.75 + 0.25 * cancel_hover)),
+            1.0,
+        );
+
+        let confirm_fill = lerp_color(theme::SIGNAL, theme::SIGNAL_D, confirm_hover);
+        painter.circle_filled(
+            confirm_center,
+            btn_d / 2.0 * (1.0 + 0.05 * confirm_hover),
+            confirm_fill.gamma_multiply(btn_alpha),
+        );
+        check_icon(
+            &painter,
+            confirm_center,
+            16.0,
+            theme::STAGE_TEXT.gamma_multiply(btn_alpha),
+            1.0,
+        );
+
+        let wave_rect = Rect::from_min_max(
+            egui::pos2(
+                cancel_rect.right() + 8.0,
+                center.y - (content_size.y - 18.0) / 2.0,
+            ),
+            egui::pos2(
+                confirm_rect.left() - 8.0,
+                center.y + (content_size.y - 18.0) / 2.0,
+            ),
+        );
+        if processing {
+            spinner_arc(
+                &painter,
+                wave_rect.center(),
+                11.0,
+                time,
+                theme::AMBER_D.gamma_multiply(rec_t),
+            );
+        } else {
+            wave_bars(&painter, wave_rect, time, level, rec_t);
+        }
     }
-    if done > 0.01 {
+
+    if phase == WidgetPhase::Done || done_t > 0.01 {
         let progress = ((elapsed - 0.05) / 0.35).clamp(0.0, 1.0);
-        check_icon(&painter, center, radius * 0.42, theme::GREEN_D.gamma_multiply(done), progress);
+        let alpha = if phase == WidgetPhase::Done { 1.0 } else { done_t };
+        check_icon(
+            &painter,
+            center,
+            17.0,
+            theme::GREEN_D.gamma_multiply(alpha),
+            progress.max(if phase == WidgetPhase::Done { 0.0 } else { 1.0 }),
+        );
     }
-    if err > 0.01 {
+    if phase == WidgetPhase::Error || err_t > 0.01 {
+        let alpha = if phase == WidgetPhase::Error { 1.0 } else { err_t };
+        let progress = if phase == WidgetPhase::Error {
+            ((elapsed - 0.05) / 0.30).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         cross_icon(
             &painter,
             center,
-            radius * 0.38,
-            theme::RED_D.gamma_multiply(err),
-            ((elapsed - 0.05) / 0.30).clamp(0.0, 1.0),
+            15.0,
+            theme::RED_D.gamma_multiply(alpha),
+            progress,
         );
     }
 
-    if mic.hovered() {
+    // --- Cursors and clicks ----------------------------------------------
+    let action_hovered = mic_hovered
+        || cancel_resp.as_ref().map(|r| r.hovered()).unwrap_or(false)
+        || confirm_resp.as_ref().map(|r| r.hovered()).unwrap_or(false);
+    if action_hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    if mic.clicked() && phase != WidgetPhase::Processing {
+    // The requests are handled by the root viewport's logic pass - make sure
+    // it ticks even when the dashboard is hidden in the tray.
+    if phase == WidgetPhase::Idle && drag.clicked() {
         state.lock().unwrap().toggle_requested = true;
-        // The request is handled by the root viewport's logic pass - make
-        // sure it ticks even when the dashboard is hidden in the tray.
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
-    if drag.hovered() && !mic.hovered() {
+    if confirm_resp.map(|r| r.clicked()).unwrap_or(false) {
+        // ✓ - stop and transcribe (same path as a mic click while recording).
+        state.lock().unwrap().toggle_requested = true;
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+    if cancel_resp.map(|r| r.clicked()).unwrap_or(false) {
+        // ✕ - throw the take away.
+        state.lock().unwrap().cancel_requested = true;
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+    if drag.hovered() && !action_hovered {
         ctx.set_cursor_icon(egui::CursorIcon::Grab);
+    }
+}
+
+/// Resizes the widget window to `desired`, growing/shrinking around a fixed
+/// anchor centre so the shape never jumps around on screen. The anchor is
+/// re-taken from the real window position whenever the shape kind changes
+/// (pill ↔ mic ↔ bar) or a drag ends; while dragging, no resize is sent.
+fn apply_widget_size(
+    ctx: &egui::Context,
+    state: &Arc<Mutex<WidgetState>>,
+    desired: Vec2,
+    kind: u8,
+    dragging: bool,
+) {
+    let outer = ctx.input(|i| i.viewport().outer_rect);
+    let monitor = ctx.input(|i| i.viewport().monitor_size);
+    let mut state = state.lock().unwrap();
+    if state.was_dragging && !dragging {
+        state.anchor_center = outer.map(|rect| rect.center());
+        state.last_sent_size = None;
+        state.last_sent_pos = None;
+    }
+    if state.anchor_center.is_none() || state.last_size_kind != kind {
+        if let Some(rect) = outer {
+            state.anchor_center = Some(rect.center());
+        }
+        state.last_sent_size = None;
+        state.last_sent_pos = None;
+        state.last_size_kind = kind;
+    }
+    state.was_dragging = dragging;
+    if dragging {
+        return;
+    }
+    let Some(anchor) = state.anchor_center else {
+        return;
+    };
+    let mut pos = anchor - desired / 2.0;
+    if let Some(monitor) = monitor {
+        pos.x = pos.x.clamp(0.0, (monitor.x - desired.x).max(0.0));
+        pos.y = pos.y.clamp(0.0, (monitor.y - desired.y).max(0.0));
+    }
+    let size_changed = state
+        .last_sent_size
+        .map(|size| (size - desired).length() > 1.0)
+        .unwrap_or(true);
+    let pos_changed = state
+        .last_sent_pos
+        .map(|sent| (sent - pos).length() > 1.0)
+        .unwrap_or(true);
+    if size_changed || pos_changed {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(desired));
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+        state.last_sent_size = Some(desired);
+        state.last_sent_pos = Some(pos);
     }
 }
 
@@ -1772,8 +2118,9 @@ pub fn widget(ui: &mut Ui, state: &Arc<Mutex<WidgetState>>) {
 // Drag-to-close
 // ---------------------------------------------------------------------------
 
-/// Edge of the "drop to close" target window, in points.
-const CLOSE_TARGET_SIZE: f32 = 148.0;
+/// Edge of the "drop to close" target window, in points. Kept small to
+/// match the pill widget - it is a modest circle, not a giant square.
+const CLOSE_TARGET_SIZE: f32 = 84.0;
 
 /// Where the close target sits: bottom centre of the widget's monitor.
 fn close_target_rect(ctx: &egui::Context) -> Rect {
@@ -1796,7 +2143,7 @@ fn close_target_rect(ctx: &egui::Context) -> Rect {
     Rect::from_center_size(
         egui::pos2(
             monitor.center().x,
-            monitor.bottom() - 48.0 - CLOSE_TARGET_SIZE / 2.0,
+            monitor.bottom() - 40.0 - CLOSE_TARGET_SIZE / 2.0,
         ),
         Vec2::splat(CLOSE_TARGET_SIZE),
     )
@@ -1804,23 +2151,7 @@ fn close_target_rect(ctx: &egui::Context) -> Rect {
 
 /// Whether a widget dropped at `widget_rect` should close the app.
 fn close_hit(target: Rect, widget_rect: Rect) -> bool {
-    target.expand(16.0).contains(widget_rect.center())
-}
-
-/// The widget window's rect, in egui points.
-#[cfg(windows)]
-fn widget_window_rect(ctx: &egui::Context) -> Option<Rect> {
-    let physical = widget_window_position()?;
-    let ppp = ctx.pixels_per_point();
-    Some(Rect::from_min_size(
-        Pos2::new(physical.x / ppp, physical.y / ppp),
-        Vec2::splat(WIDGET_SIZE),
-    ))
-}
-
-#[cfg(not(windows))]
-fn widget_window_rect(_: &egui::Context) -> Option<Rect> {
-    None
+    target.expand(14.0).contains(widget_rect.center())
 }
 
 /// Shows the drop-to-close target in its own small, click-through,
@@ -1837,6 +2168,7 @@ fn show_close_target(ctx: &egui::Context, target: Rect, hot: bool) {
             .with_taskbar(false)
             .with_resizable(false)
             .with_active(false)
+            .with_has_shadow(false)
             .with_transparent(true)
             .with_mouse_passthrough(true),
         move |ctx, _class| {
@@ -1848,53 +2180,62 @@ fn show_close_target(ctx: &egui::Context, target: Rect, hot: bool) {
 }
 
 fn paint_close_target(ui: &mut Ui, hot: bool) {
+    suppress_window_shadow("Wispr Local close target");
     let rect = ui.max_rect();
     let center = rect.center();
     let painter = ui.painter();
     let t = ui
         .ctx()
-        .animate_bool_with_time(egui::Id::unique("close-target-hot"), hot, 0.10);
-    let radius = rect.width().min(rect.height()) * 0.30;
+        .animate_bool_with_time(egui::Id::unique("close-target-hot"), hot, 0.12);
+    // Same visual language as the widget: dark disc, hairline stroke, one
+    // signal dot. Hovering/dropping over it warms the disc to dark red, the
+    // stroke goes red, a ring appears and the dot grows.
+    let radius = rect.width().min(rect.height()) * 0.33 * (1.0 + 0.10 * t);
 
     radial_glow(
         painter,
         center,
-        radius + 22.0,
-        Color32::from_rgba_unmultiplied(255, 122, 107, (10.0 + 26.0 * t) as u8),
+        radius + 18.0,
+        Color32::from_rgba_unmultiplied(255, 122, 107, (10.0 + 24.0 * t) as u8),
     );
     painter.circle_filled(
         center,
-        radius + 6.0,
-        Color32::from_rgba_unmultiplied(21, 29, 38, 165),
+        radius,
+        lerp_color(
+            Color32::from_rgba_unmultiplied(21, 29, 38, 205),
+            Color32::from_rgba_unmultiplied(66, 32, 28, 235),
+            t,
+        ),
     );
     painter.circle_stroke(
         center,
-        radius + 6.0,
+        radius,
         Stroke::new(1.0, lerp_color(theme::STAGE_LINE, theme::RED_D, t)),
     );
-    // Just a red dot in the middle of the circle.
+    if t > 0.01 {
+        painter.circle_stroke(
+            center,
+            radius + 5.0,
+            Stroke::new(1.0, theme::RED_D.gamma_multiply(0.5 * t)),
+        );
+    }
+    // The dot fades out as the target heats up: by then the dragged pill
+    // covers the centre, and a dot bleeding through it looks like a smudge.
     painter.circle_filled(
         center,
-        4.0 + 2.0 * t,
-        lerp_color(theme::RED_D.gamma_multiply(0.8), theme::RED_D, t),
+        3.0 * (1.0 - 0.6 * t),
+        theme::RED_D.gamma_multiply(0.55 * (1.0 - t)),
     );
-}
-
-/// Right-now state of the physical left mouse button. The OS move loop
-/// swallows the button-up, so egui's pointer state can go stale mid-drag.
-#[cfg(windows)]
-fn left_button_down() -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-    unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 }
-}
-
-#[cfg(not(windows))]
-fn left_button_down() -> bool {
-    true
 }
 
 #[cfg(windows)]
 fn widget_hwnd() -> Option<windows::Win32::Foundation::HWND> {
+    window_hwnd("Wispr Local widget")
+}
+
+/// Finds this process's window with the given title, if it exists yet.
+#[cfg(windows)]
+fn window_hwnd(title: &str) -> Option<windows::Win32::Foundation::HWND> {
     use windows::{
         core::BOOL,
         Win32::{
@@ -1903,9 +2244,14 @@ fn widget_hwnd() -> Option<windows::Win32::Foundation::HWND> {
         },
     };
 
+    struct FindWindow<'a> {
+        title: &'a str,
+        found: Option<HWND>,
+    }
+
     unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
         unsafe {
-            let slot = &mut *(lparam.0 as *mut Option<HWND>);
+            let state = &mut *(lparam.0 as *mut FindWindow);
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid == std::process::id() {
@@ -1913,8 +2259,8 @@ fn widget_hwnd() -> Option<windows::Win32::Foundation::HWND> {
                 let len = GetWindowTextW(hwnd, &mut buffer);
                 if len > 0 {
                     let title = String::from_utf16_lossy(&buffer[..len as usize]);
-                    if title == "Wispr Local widget" {
-                        *slot = Some(hwnd);
+                    if title == state.title {
+                        state.found = Some(hwnd);
                         return false.into();
                     }
                 }
@@ -1924,22 +2270,135 @@ fn widget_hwnd() -> Option<windows::Win32::Foundation::HWND> {
     }
 
     unsafe {
-        let mut found: Option<HWND> = None;
-        let _ = EnumWindows(Some(callback), LPARAM(&mut found as *mut _ as isize));
-        found
+        let mut state = FindWindow {
+            title,
+            found: None,
+        };
+        let _ = EnumWindows(
+            Some(callback),
+            LPARAM(&mut state as *mut FindWindow as isize),
+        );
+        state.found
+    }
+}
+
+/// Removes the DWM frame/shadow from one of our undecorated windows.
+///
+/// egui-winit always requests winit's "undecorated shadow" for undecorated
+/// windows (it ignores the builder's has_shadow), which draws a faint
+/// rectangular outline at the window edge. The widget window is mostly
+/// transparent padding around the pill, so that outline reads as an ugly
+/// box around it.
+///
+/// winit implements that shadow by growing the proposed client rect by 1px
+/// top/bottom in WM_NCCALCSIZE, leaving a 1px non-client strip for DWM to
+/// draw the frame in. The subclass below runs after winit's handler and
+/// takes those 1px back, leaving no non-client area - and no shadow.
+/// Installed once per window handle. MUST be called from the thread that
+/// owns the window (the egui UI thread): SetWindowSubclass silently fails
+/// from other threads. Callers therefore invoke it from the widget/close
+/// target paint paths; it is a cheap atomic check once installed.
+#[cfg(windows)]
+pub fn suppress_window_shadow(title: &str) {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+
+    use windows::Win32::UI::Shell::SetWindowSubclass;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, SWP_FRAMECHANGED, SWP_NOZORDER, SWP_NOMOVE, SWP_NOSIZE,
+    };
+
+    static WIDGET_INSTALLED: AtomicIsize = AtomicIsize::new(0);
+    static CLOSE_TARGET_INSTALLED: AtomicIsize = AtomicIsize::new(0);
+    let installed = if title == "Wispr Local widget" {
+        &WIDGET_INSTALLED
+    } else {
+        &CLOSE_TARGET_INSTALLED
+    };
+    let known = installed.load(Ordering::SeqCst);
+    // The widget window lives for the whole session: fast-path once done.
+    // The close target is destroyed/recreated every drag, so its handle
+    // must be re-resolved (and re-subclassed) whenever it changes.
+    if title == "Wispr Local widget" && known != 0 {
+        return;
+    }
+
+    let Some(hwnd) = window_hwnd(title) else {
+        return;
+    };
+    if known == hwnd.0 as isize {
+        return;
+    }
+    unsafe {
+        let ok = SetWindowSubclass(hwnd, Some(no_shadow_subclass_proc), 0x5749_5350, 0);
+        if !ok.as_bool() {
+            return;
+        }
+        installed.store(hwnd.0 as isize, Ordering::SeqCst);
+        // Force a non-client recalc so the shadow tweak is re-evaluated
+        // (and undone by the subclass) right away, not at the next resize.
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+        );
     }
 }
 
 #[cfg(windows)]
-pub fn widget_window_position() -> Option<egui::Pos2> {
+unsafe extern "system" fn no_shadow_subclass_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+    _uid_subclass: usize,
+    _ref_data: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::Shell::DefSubclassProc;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsZoomed, NCCALCSIZE_PARAMS, WM_NCCALCSIZE,
+    };
+
+    let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    if msg == WM_NCCALCSIZE && wparam.0 != 0 && !unsafe { IsZoomed(hwnd) }.as_bool() {
+        let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
+        if !params.is_null() {
+            unsafe {
+                (*params).rgrc[0].top -= 1;
+                (*params).rgrc[0].bottom -= 1;
+            }
+        }
+    }
+    result
+}
+
+#[cfg(not(windows))]
+pub fn suppress_window_shadow(_title: &str) {}
+
+/// The widget window's physical rect (left, top, right, bottom), in pixels.
+#[cfg(windows)]
+pub fn widget_window_physical_rect() -> Option<(f32, f32, f32, f32)> {
     use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
 
     unsafe {
         let hwnd = widget_hwnd()?;
         let mut rect = RECT::default();
         GetWindowRect(hwnd, &mut rect).ok()?;
-        Some(egui::pos2(rect.left as f32, rect.top as f32))
+        Some((
+            rect.left as f32,
+            rect.top as f32,
+            rect.right as f32,
+            rect.bottom as f32,
+        ))
     }
+}
+
+#[cfg(not(windows))]
+pub fn widget_window_physical_rect() -> Option<(f32, f32, f32, f32)> {
+    None
 }
 
 #[cfg(windows)]
@@ -1978,9 +2437,11 @@ mod tests {
 
     #[test]
     fn close_target_hit_test_follows_the_widget_center() {
-        let target = Rect::from_center_size(egui::pos2(960.0, 990.0), Vec2::splat(148.0));
-        let on_target = Rect::from_min_size(egui::pos2(908.0, 938.0), Vec2::splat(WIDGET_SIZE));
-        let away = Rect::from_min_size(egui::pos2(200.0, 200.0), Vec2::splat(WIDGET_SIZE));
+        let target =
+            Rect::from_center_size(egui::pos2(960.0, 990.0), Vec2::splat(CLOSE_TARGET_SIZE));
+        let on_target =
+            Rect::from_min_size(egui::pos2(928.0, 976.0), Vec2::new(60.0, 24.0));
+        let away = Rect::from_min_size(egui::pos2(200.0, 200.0), Vec2::new(64.0, 28.0));
         assert!(close_hit(target, on_target));
         assert!(!close_hit(target, away));
     }

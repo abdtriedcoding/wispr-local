@@ -6,7 +6,9 @@
 [![Runs offline](https://img.shields.io/badge/runs-100%25%20offline-2E7D32.svg)](#the-desktop-app)
 
 A private, offline, subscription-free dictation app for Windows, inspired by Wispr Flow.
-Speech is transcribed locally with Whisper (via whisper.cpp). Nothing leaves the machine.
+Speech is transcribed locally — Parakeet via transcribe.cpp by default (live
+streaming captions, as in T3 Code), with whisper.cpp models also supported.
+Nothing leaves the machine.
 
 ## Overview
 
@@ -56,12 +58,24 @@ git clone https://github.com/abdtriedcoding/wispr-local.git
 cd wispr-local
 ```
 
-The Whisper model (~148 MB) is not in the repo. Download
-[`ggml-base.en.bin`](https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin)
-and put it in `models\` at the repo root, so the full path is
-`wispr-local\models\ggml-base.en.bin`. This is the only download the app ever
-needs — after this it runs fully offline. (It is English-only;
-`--model <path>` / `WISPR_MODEL` can point at any other `ggml-*.bin` later.)
+No model is in the repo — download one into `models\` at the repo root.
+After this one-time download the app runs fully offline.
+
+**Recommended: Parakeet via transcribe.cpp** (the same engine T3 Code uses
+for its mic dictation — streaming live captions, ~15× faster than the
+Whisper path on this machine's CPU, and no autoregressive decoder to
+hallucinate text over silence):
+
+- [`parakeet-unified-en-0.6b-Q8_0.gguf`](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/main/parakeet-unified-en-0.6b-Q8_0.gguf)
+  (~731 MB; weights under the NVIDIA Open Model License, engine MIT)
+- [`silero-vad-v6.2-F32.gguf`](https://huggingface.co/handy-computer/silero-vad-v6.2-gguf/resolve/main/silero-vad-v6.2-F32.gguf)
+  (~1 MB; silence gate so noise/silence never becomes text)
+
+**Alternative: Whisper** — [`ggml-small.en.bin`](https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin)
+(~465 MB, English-only). The engine is chosen by extension: `.gguf` →
+transcribe.cpp/Parakeet, `.bin` → whisper.cpp. `--model <path>` /
+`WISPR_MODEL` can point at any other model later (multilingual GGUFs such as
+`nemotron-labs-unified-asr-0.6b` also work on the transcribe.cpp path).
 
 ### 3. Build (same PowerShell window)
 
@@ -140,8 +154,11 @@ wispr-local --help
 ```
 
 Set `WISPR_MODEL` to change the default model path. Without it, the app looks
-for `models\ggml-base.en.bin` relative to the current directory, then next to
+for `models\parakeet-unified-en-0.6b-Q8_0.gguf` first, then
+`models\ggml-small.en.bin` — relative to the current directory, then next to
 the exe (`models\` under the repo root when launched via the shortcut).
+`WISPR_VAD` overrides the Silero VAD path (default: `silero-vad-v6.2-F32.gguf`
+next to the ASR model; missing VAD just disables the silence gate).
 
 Transcription language follows the model: `.en.` models are pinned to
 English, multilingual models (e.g. `ggml-base.bin`) auto-detect the language.
@@ -170,9 +187,11 @@ changes the port if 7878 is taken.
 ## Architecture
 
 ```
-cpal mic capture ──► resample 16 kHz ──► whisper.cpp (whisper-rs)
-                                              │
-browser/WAV upload ───────────────────────────┤
+cpal mic capture ──► resample 16 kHz ──► Silero VAD gate ──► ASR engine
+                                              │                 │
+browser/WAV upload ───────────────────────────┘                 │
+        (engine by model extension: .gguf = Parakeet via transcribe.cpp,
+         live streaming captions; .bin = Whisper via whisper-rs, batch)
                                               ▼
                           transcript ──► arboard clipboard + enigo Ctrl+V
 ```
@@ -180,7 +199,7 @@ browser/WAV upload ────────────────────�
 | File | Responsibility |
 |---|---|
 | `app/src/main.rs` | CLI, model resolution, desktop/serve entry points |
-| `app/src/asr.rs` | Whisper context, transcription, non-speech marker cleanup |
+| `app/src/asr.rs` | ASR engines (Parakeet via transcribe-cpp / Whisper via whisper-rs), Silero VAD silence gate, live-caption streaming, non-speech marker cleanup, personal dictionary |
 | `app/src/audio.rs` | WAV decoding, resampling, microphone recording, level meter |
 | `app/src/hotkey.rs` | Dictation chord detection (clean `Ctrl+Alt` tap) |
 | `app/src/inject.rs` | Clipboard + paste into the focused window |
@@ -209,9 +228,10 @@ MinGW toolchain (MSVC-only flags and library naming).
   `libwinpthread-1.dll` from your MinGW `bin` folder into
   `app\target\release\`, or launch via `.\run.ps1`.
 - **"failed to load model" on start.**
-  The model file is missing or misnamed. It must be exactly
-  `models\ggml-base.en.bin` at the repo root (148 MB) — or pass
-  `--model <path>` / set `WISPR_MODEL`.
+  The model file is missing or misnamed. Use
+  `models\parakeet-unified-en-0.6b-Q8_0.gguf` (~731 MB, recommended) or
+  `models\ggml-small.en.bin` (~465 MB) at the repo root — or pass
+  `--model <path>` / set `WISPR_MODEL`. The engine follows the extension.
 - **No microphone / recording does nothing.**
   Check Windows Settings → Privacy & security → Microphone access for
   desktop apps, and run `wispr-local devices` to see what Windows reports.
@@ -242,11 +262,23 @@ from the dashboard's *Clear all*).
 
 ## Performance
 
-- Model: `ggml-base.en` (~148 MB), loaded once at startup.
-- Release build: ~4x real-time transcription on the author's CPU
-  (7.9 s of speech in ~1.9 s).
-- Threads capped at 4.
-- Desktop app working set: ~285 MB including the model.
+Measured on the author's machine (i5-1235U, Iris Xe iGPU, CPU backend),
+7.9 s test utterance:
+
+- **Parakeet Q8_0 (transcribe.cpp, CPU)**: batch transcription **0.81 s**;
+  streaming shows the first words ~0.2 s after speech starts and the final
+  text lands ~0.2–0.5 s after you stop (compute overlaps speaking).
+  Silence/noise clips return empty in ~0.2 s (Silero gate: ~5 ms).
+- **Whisper `ggml-small.en` (whisper.cpp, beam search)**: **5.71 s** batch
+  after you stop (~1.4× real time), and it can hallucinate on noise
+  (3 s of static → “(water running)”); the Silero gate now short-circuits
+  those clips to empty before ASR runs.
+- Model weights are memory-mapped and loaded once at startup; the desktop
+  app working set is dominated by the model file's page-cache residency.
+- Optional speed-up: installing the Vulkan SDK and enabling
+  transcribe-cpp's `vulkan` feature roughly halves Parakeet batch time on
+  integrated GPUs (~0.39 s measured via T3 Code's build on the same clip).
+  It is off by default because the SDK is a heavyweight extra prerequisite.
 
 ## License
 

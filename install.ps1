@@ -2,13 +2,17 @@
 # (with the app icon) plus an App Paths entry so Windows search finds it.
 $root = $PSScriptRoot
 $exe = Join-Path $root "app\target\release\wispr-local.exe"
-$model = Join-Path $root "models\ggml-base.en.bin"
+# Preferred engine: Parakeet GGUF (transcribe.cpp). Whisper .bin still works.
+$model = Join-Path $root "models\parakeet-unified-en-0.6b-Q8_0.gguf"
+if (-not (Test-Path $model)) {
+    $model = Join-Path $root "models\ggml-small.en.bin"
+}
 
 if (-not (Test-Path $exe)) {
     throw "wispr-local.exe not found. Build it first: cd app; cargo build --release"
 }
 if (-not (Test-Path $model)) {
-    throw "Model not found at $model. Download ggml-base.en.bin into models\\ first (see README)."
+    throw "No model found in models\\. Download parakeet-unified-en-0.6b-Q8_0.gguf (recommended) or ggml-small.en.bin into models\\ first (see README)."
 }
 
 # The exe links against the MinGW runtime. Copy it next to the binary so the
