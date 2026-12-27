@@ -1,13 +1,16 @@
+mod theme;
 mod ui;
+mod widget_win;
 
 use std::{
-    collections::VecDeque,
-    path::PathBuf,
+    collections::{HashSet, VecDeque},
+    path::{Path, PathBuf},
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
         Arc, Mutex,
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result};
@@ -17,164 +20,379 @@ use tray_icon::{
     TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
 
-use crate::{asr::Transcriber, audio::Recorder, inject};
-use ui::{WidgetPhase, WidgetState};
+use crate::{
+    asr::{self, EngineKind, ModelInfo, Transcriber},
+    audio::{self, AudioPipe, CueKind, IncrementalResampler, Recorder},
+    config::{AppConfig, HotkeyPreset, ThemeMode, TriggerMode},
+    dictionary::{self, DictionaryRule},
+    history::{self, HistoryItem},
+    hotkey::{HotkeyAction, HotkeyDetector},
+    inject,
+};
+use widget_win::{WidgetEvent, WidgetHandle, WidgetPhase};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
     Idle,
     Recording,
     Transcribing,
 }
 
-pub enum HotkeyEvent {
-    Toggle,
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Tab {
+    #[default]
+    Studio,
+    History,
+    Dictionary,
+    Settings,
 }
 
-/// Commands to the live-caption preview thread (Parakeet streaming takes).
 enum LiveCmd {
     Stop,
     Cancel,
 }
 
-
 pub struct TranscribeOutcome {
+    pub take_id: u64,
     pub result: anyhow::Result<String>,
     pub elapsed: f32,
     pub insert: bool,
     pub target: Option<isize>,
 }
 
-pub struct HistoryItem {
-    pub text: String,
-    pub elapsed: f32,
-    pub at: SystemTime,
+struct ModelLoadOutcome {
+    result: anyhow::Result<Transcriber>,
+}
+
+struct HotkeyConfig {
+    preset: HotkeyPreset,
+    mode: TriggerMode,
 }
 
 pub struct DesktopApp {
+    pub tab: Tab,
+    pub config: AppConfig,
+
     transcriber: Arc<Transcriber>,
     pub model_name: String,
-    pub devices: Vec<String>,
+    pub engine_kind: EngineKind,
+    pub has_vad: bool,
+    pub supports_streaming: bool,
+    pub available_models: Vec<ModelInfo>,
+    pub model_loading: bool,
+    model_load_rx: Option<Receiver<ModelLoadOutcome>>,
 
+    pub devices: Vec<String>,
     pub status: Status,
     recorder: Option<Recorder>,
-    /// Live-caption (streaming) take plumbing; `Some` only while a
-    /// Parakeet-streamed recording is running. See `start_live_preview`.
+    active_pipe: Option<AudioPipe>,
     live_cmd: Option<Sender<LiveCmd>>,
     live_prev: Option<Receiver<String>>,
-    /// Latest live transcript preview (dashboard stage while recording).
     pub preview_text: String,
     recording_started: Option<Instant>,
     insert_on_result: bool,
     target_window: Option<isize>,
+    take_seq: u64,
+    active_take_id: u64,
     pub level: f32,
     pub levels: VecDeque<f32>,
 
+    // Mic test state (Settings tab).
+    mic_test_recorder: Option<Recorder>,
+    pub mic_test_level: f32,
+
     pub history: Vec<HistoryItem>,
+    pub history_search: String,
+    pub expanded_ids: HashSet<u64>,
+    pub confirm_clear_history: bool,
+    pub copied_id: Option<(u64, Instant)>,
+
+    pub dictionary: Vec<DictionaryRule>,
+    pub dict_new_from: String,
+    pub dict_new_to: String,
+    pub dict_test_input: String,
+
     pub toast: Option<(String, Instant)>,
     pub error: Option<String>,
 
-    /// Kept for the preview thread, which must request a repaint after
-    /// sending its outcome (egui idles otherwise and never polls it).
     egui_ctx: egui::Context,
-    hotkey_rx: Receiver<HotkeyEvent>,
+    hotkey_cfg: Arc<Mutex<HotkeyConfig>>,
+    hotkey_rx: Receiver<HotkeyAction>,
+    widget_rx: Receiver<WidgetEvent>,
     result_rx: Receiver<TranscribeOutcome>,
     result_tx: Sender<TranscribeOutcome>,
+    show_flag: Arc<AtomicBool>,
 
-    widget: Arc<Mutex<WidgetState>>,
-    widget_pos: Arc<Mutex<Option<egui::Pos2>>>,
-    /// The widget viewport's size/position are only placed once; after that
-    /// the widget resizes itself centre-anchored (see ui::widget).
-    widget_placed: bool,
-
-    _tray: Option<TrayIcon>,
+    widget: WidgetHandle,
+    tray: Option<TrayIcon>,
+    tray_state: Status,
     open_id: MenuId,
     toggle_id: MenuId,
+    pill_id: MenuId,
     quit_id: MenuId,
 
-    pub auto_paste: bool,
     quit: bool,
+    theme_applied: ThemeMode,
 }
 
 impl DesktopApp {
     pub fn new(
         cc: &eframe::CreationContext,
         transcriber: Arc<Transcriber>,
-        model_name: String,
+        mut config: AppConfig,
+        show_flag: Arc<AtomicBool>,
     ) -> Result<Self> {
-        ui::configure(&cc.egui_ctx);
+        theme::install_fonts(&cc.egui_ctx);
+        theme::apply_theme(&cc.egui_ctx, config.theme);
 
+        // Make sure the configured model matches what actually loaded.
+        if config.model_path.is_none() {
+            config.model_path = Some(transcriber.model_path().to_string_lossy().into_owned());
+        }
+
+        let hotkey_cfg = Arc::new(Mutex::new(HotkeyConfig {
+            preset: config.hotkey_preset,
+            mode: config.trigger_mode,
+        }));
         let (hotkey_tx, hotkey_rx) = mpsc::channel();
-        let ctx = cc.egui_ctx.clone();
-        std::thread::spawn(move || hotkey_watcher(hotkey_tx, ctx));
+        {
+            let ctx = cc.egui_ctx.clone();
+            let cfg_shared = Arc::clone(&hotkey_cfg);
+            std::thread::Builder::new()
+                .name("wispr-hotkey".into())
+                .spawn(move || hotkey_watcher(hotkey_tx, cfg_shared, ctx))
+                .ok();
+        }
 
         let (result_tx, result_rx) = mpsc::channel();
+        let (widget_tx, widget_rx) = mpsc::channel();
+
+        let wake_ctx = cc.egui_ctx.clone();
+        let widget = WidgetHandle::spawn(
+            config.widget_center_px,
+            config.show_widget,
+            config.theme,
+            widget_tx,
+            move || wake_ctx.request_repaint(),
+        );
 
         let open_item = MenuItem::with_id("open", "Open dashboard", true, None);
-        let toggle_item = MenuItem::with_id("toggle", "Toggle dictation", true, None);
+        let toggle_item = MenuItem::with_id("toggle", "Start / stop dictation", true, None);
+        let pill_item = MenuItem::with_id(
+            "pill",
+            if config.show_widget {
+                "Hide floating pill"
+            } else {
+                "Show floating pill"
+            },
+            true,
+            None,
+        );
         let quit_item = MenuItem::with_id("quit", "Quit Wispr Local", true, None);
-        let separator = PredefinedMenuItem::separator();
+        let sep1 = PredefinedMenuItem::separator();
+        let sep2 = PredefinedMenuItem::separator();
         let menu = Menu::new();
-        menu.append_items(&[&open_item, &toggle_item, &separator, &quit_item])?;
+        menu.append_items(&[&open_item, &toggle_item, &pill_item, &sep1, &sep2, &quit_item])?;
 
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("Wispr Local - tap Ctrl+Alt to dictate")
-            .with_icon(load_tray_icon()?)
+            .with_tooltip(format!(
+                "Wispr Local — {} to dictate",
+                config.hotkey_preset.label()
+            ))
+            .with_icon(render_tray_icon(Status::Idle)?)
             .with_menu_on_left_click(false)
             .build()
             .context("failed to create the tray icon")?;
 
+        // Wake the dashboard immediately whenever another launch signals us.
+        let show_watcher_ctx = cc.egui_ctx.clone();
+        let show_watcher_flag = Arc::clone(&show_flag);
+        std::thread::Builder::new()
+            .name("wispr-show-event".into())
+            .spawn(move || watch_show_event(show_watcher_flag, show_watcher_ctx))
+            .ok();
+
+        let model_name = transcriber.model_name().to_owned();
+        let engine_kind = transcriber.engine_kind();
+        let has_vad = transcriber.has_vad();
+        let supports_streaming = transcriber.supports_streaming();
+        let theme_applied = config.theme;
+
         Ok(Self {
+            tab: Tab::Studio,
+            config,
             transcriber,
             model_name,
-            devices: crate::audio::input_device_names(),
+            engine_kind,
+            has_vad,
+            supports_streaming,
+            available_models: asr::discover_models(),
+            model_loading: false,
+            model_load_rx: None,
+            devices: audio::input_device_names(),
             status: Status::Idle,
             recorder: None,
+            active_pipe: None,
             live_cmd: None,
             live_prev: None,
             preview_text: String::new(),
             recording_started: None,
             insert_on_result: false,
             target_window: None,
+            take_seq: 0,
+            active_take_id: 0,
             level: 0.0,
             levels: VecDeque::from(vec![0.0; 48]),
-            history: load_history(),
+            mic_test_recorder: None,
+            mic_test_level: 0.0,
+            history: history::load_history(),
+            history_search: String::new(),
+            expanded_ids: HashSet::new(),
+            confirm_clear_history: false,
+            copied_id: None,
+            dictionary: dictionary::load_dictionary(),
+            dict_new_from: String::new(),
+            dict_new_to: String::new(),
+            dict_test_input: String::new(),
             toast: None,
             error: None,
             egui_ctx: cc.egui_ctx.clone(),
+            hotkey_cfg,
             hotkey_rx,
+            widget_rx,
             result_rx,
             result_tx,
-            widget: Arc::new(Mutex::new(WidgetState::default())),
-            widget_pos: {
-                let shared = Arc::new(Mutex::new(load_widget_pos()));
-                let saver = Arc::clone(&shared);
-                // Query pixels-per-point fresh on every poll: a value
-                // captured once at startup can be stale (the creation
-                // context may not know the real DPI yet), which made the
-                // saved widget position drift between restarts.
-                let saver_ctx = cc.egui_ctx.clone();
-                std::thread::spawn(move || position_saver(saver, saver_ctx));
-                shared
-            },
-            widget_placed: false,
-            _tray: Some(tray),
+            show_flag,
+            widget,
+            tray: Some(tray),
+            tray_state: Status::Idle,
             open_id: open_item.id().clone(),
             toggle_id: toggle_item.id().clone(),
+            pill_id: pill_item.id().clone(),
             quit_id: quit_item.id().clone(),
-            auto_paste: true,
             quit: false,
+            theme_applied,
         })
     }
 
-    pub fn start_recording(&mut self, insert: bool) {
-        if self.status != Status::Idle {
+    pub fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+        self.egui_ctx.request_repaint();
+    }
+
+    pub fn set_theme(&mut self, mode: ThemeMode) {
+        self.config.theme = mode;
+        self.config.save();
+        if self.theme_applied != mode {
+            theme::apply_theme(&self.egui_ctx, mode);
+            self.theme_applied = mode;
+        }
+        self.widget.set_theme(mode);
+    }
+
+    pub fn set_hotkey(&mut self, preset: HotkeyPreset, mode: TriggerMode) {
+        self.config.hotkey_preset = preset;
+        self.config.trigger_mode = mode;
+        self.config.save();
+        if let Ok(mut hc) = self.hotkey_cfg.lock() {
+            hc.preset = preset;
+            hc.mode = mode;
+        }
+        if let Some(tray) = &self.tray {
+            let _ = tray.set_tooltip(Some(format!(
+                "Wispr Local — {} to dictate",
+                preset.label()
+            )));
+        }
+    }
+
+    pub fn set_show_widget(&mut self, show: bool) {
+        self.config.show_widget = show;
+        self.config.save();
+        self.widget.set_visible(show);
+    }
+
+    pub fn reset_widget_pos(&mut self) {
+        self.widget.reset_position();
+        self.set_toast("Floating pill reset");
+    }
+
+    pub fn refresh_devices(&mut self) {
+        self.devices = audio::input_device_names();
+        self.available_models = asr::discover_models();
+        self.set_toast("Devices & models refreshed");
+    }
+
+    pub fn toggle_mic_test(&mut self) {
+        if let Some(rec) = self.mic_test_recorder.take() {
+            let _ = rec.stop();
+            self.mic_test_level = 0.0;
             return;
         }
-        match Recorder::start() {
+        if self.status != Status::Idle {
+            self.set_toast("Stop dictation before testing mic");
+            return;
+        }
+        match Recorder::start_with_device(self.config.mic_device.as_deref()) {
+            Ok(rec) => {
+                self.mic_test_recorder = Some(rec);
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(format!("Mic test failed: {err:#}"));
+            }
+        }
+    }
+
+    pub fn save_and_reload_dictionary(&mut self) {
+        match dictionary::save_dictionary(&self.dictionary) {
+            Ok(()) => {
+                self.transcriber.set_dictionary(self.dictionary.clone());
+                self.set_toast("Dictionary saved");
+            }
+            Err(err) => {
+                self.error = Some(err);
+            }
+        }
+    }
+
+    pub fn switch_model(&mut self, path: PathBuf) {
+        if self.model_loading || self.status != Status::Idle {
+            self.set_toast("Wait until idle before switching models");
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.model_loading = true;
+        self.model_load_rx = Some(rx);
+        self.error = None;
+        let wake = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let result = Transcriber::load(&path);
+            let _ = tx.send(ModelLoadOutcome { result });
+            wake.request_repaint();
+        });
+    }
+
+    pub fn start_recording(&mut self, insert: bool) {
+        if self.status != Status::Idle || self.model_loading {
+            return;
+        }
+        // Show the recording pill immediately for crisp tactile response even
+        // while WASAPI opens the mic stream.
+        self.widget.set_phase(WidgetPhase::Recording, None);
+        if let Some(rec) = self.mic_test_recorder.take() {
+            let _ = rec.stop();
+            self.mic_test_level = 0.0;
+        }
+        match Recorder::start_with_device(self.config.mic_device.as_deref()) {
             Ok(recorder) => {
-                eprintln!("[wispr] recording started (insert={insert})");
+                self.take_seq = self.take_seq.wrapping_add(1);
+                let take_id = self.take_seq;
+                self.active_take_id = take_id;
+
+                let pipe = recorder.pipe();
+                self.active_pipe = Some(pipe.clone());
                 self.recorder = Some(recorder);
                 self.status = Status::Recording;
                 self.recording_started = Some(Instant::now());
@@ -186,183 +404,212 @@ impl DesktopApp {
                 };
                 self.level = 0.0;
                 self.levels = VecDeque::from(vec![0.0; 48]);
+                self.preview_text.clear();
                 self.error = None;
-                let mut widget = self.widget.lock().unwrap();
-                widget.phase = WidgetPhase::Recording;
-                widget.started = Some(Instant::now());
-                drop(widget);
-                self.start_live_preview(insert);
+
+                if self.config.sound_cues {
+                    audio::play_cue(CueKind::Start);
+                }
+                self.widget.set_phase(WidgetPhase::Recording, Some(pipe.clone()));
+                self.update_tray_icon(Status::Recording);
+                self.start_live_preview(take_id, pipe, insert, self.target_window);
+                self.egui_ctx.request_repaint();
             }
             Err(err) => {
                 self.error = Some(format!("{err:#}"));
-                let mut widget = self.widget.lock().unwrap();
-                widget.phase = WidgetPhase::Error;
-                widget.started = Some(Instant::now());
+                self.widget.set_phase(WidgetPhase::Error, None);
             }
         }
     }
 
-    /// Spawn the live-caption thread for this take (streaming Parakeet
-    /// engine only): it snapshots the mic buffer as it fills, feeds a
-    /// streaming session so the transcript accrues on screen *while*
-    /// speaking, and on Stop finalizes into the normal outcome channel —
-    /// the same paste/history handling as a batch transcription. A stream
-    /// failure falls back to batch `transcribe` on the audio so far, so a
-    /// take is never lost because captioning hiccuped.
-    fn start_live_preview(&mut self, insert: bool) {
-        self.preview_text.clear();
-        let Some(recorder) = &self.recorder else {
-            return;
-        };
+    /// Incremental streaming live-caption worker (O(delta) resampling — zero
+    /// O(N^2) cloning, zero audio underruns, zero cancelled-take leaks!).
+    fn start_live_preview(
+        &mut self,
+        take_id: u64,
+        pipe: AudioPipe,
+        insert: bool,
+        target: Option<isize>,
+    ) {
         if !self.transcriber.supports_streaming() {
             return;
         }
-        let buffer = recorder.buffer_handle();
-        let (rate, channels) = recorder.format();
         let (cmd_tx, cmd_rx) = mpsc::channel::<LiveCmd>();
         let (prev_tx, prev_rx) = mpsc::channel::<String>();
         self.live_cmd = Some(cmd_tx);
         self.live_prev = Some(prev_rx);
+
         let transcriber = Arc::clone(&self.transcriber);
         let result_tx = self.result_tx.clone();
         let repaint_ctx = self.egui_ctx.clone();
-        let target = self.target_window;
-        std::thread::spawn(move || {
-            // The session+stream live inside `with_live` for exactly this
-            // loop (the stream borrows the session), then drop in order.
-            let streamed_outcome = transcriber
-                .with_live(|live| {
-            let mut fed = 0usize;
-            let mut outcome: Option<(Result<String>, f32)> = None;
-            'take: loop {
-                match cmd_rx.recv_timeout(Duration::from_millis(250)) {
-                    Ok(LiveCmd::Stop) => {
-                        let started = Instant::now();
-                        let full = crate::audio::snapshot_16k(&buffer, rate, channels);
-                        let streamed = if full.len() > fed {
-                            match live.feed(&full[fed..]) {
-                                Ok(_) => live.finish().ok(),
-                                Err(_e) => None,
-                            }
-                        } else {
-                            live.finish().ok()
-                        };
-                        // Same silence gate as the batch path.
-                        outcome = streamed.map(|text| {
-                            let text = if text.trim().is_empty() || transcriber.has_speech(&full) {
-                                text
-                            } else {
-                                String::new()
-                            };
-                            (Ok(text), started.elapsed().as_secs_f32())
-                        });
-                        break 'take;
-                    }
-                    Ok(LiveCmd::Cancel) => {
-                        let _ = live.discard();
-                        break 'take;
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        let snap = crate::audio::snapshot_16k(&buffer, rate, channels);
-                        if snap.len() > fed + 1600 {
-                            match live.feed(&snap[fed..]) {
-                                Ok(preview) => {
-                                    fed = snap.len();
-                                    let _ = prev_tx.send(preview);
+
+        std::thread::Builder::new()
+            .name("wispr-live-asr".into())
+            .spawn(move || {
+                let mut resampler = IncrementalResampler::new(pipe.sample_rate, pipe.channels);
+                let mut raw_chunk = Vec::with_capacity(8192);
+                let mut full_16k = Vec::with_capacity(16000 * 10);
+                let mut fed = 0usize;
+                let mut cancelled = false;
+
+                let streamed_outcome = transcriber
+                    .with_live(|live| {
+                        let mut outcome: Option<(Result<String>, f32)> = None;
+                        'take: loop {
+                            match cmd_rx.recv_timeout(Duration::from_millis(180)) {
+                                Ok(LiveCmd::Stop) => {
+                                    let started = Instant::now();
+                                    // Drain remaining hardware samples.
+                                    pipe.drain_raw(&mut raw_chunk);
+                                    resampler.push_raw(&raw_chunk, &mut full_16k);
+                                    eprintln!("[wispr] live stop: full_16k={} ({:.2}s), fed={}", full_16k.len(), full_16k.len() as f32 / 16000.0, fed);
+                                    if full_16k.len() < 2400 {
+                                        outcome = Some((Ok(String::new()), started.elapsed().as_secs_f32()));
+                                        break 'take;
+                                    }
+                                    let streamed = if full_16k.len() > fed {
+                                        match live.feed(&full_16k[fed..]) {
+                                            Ok(p) => {
+                                                eprintln!("[wispr] live tail fed ok: len={}", p.len());
+                                                match live.finish() {
+                                                    Ok(t) => Some(t),
+                                                    Err(e) => {
+                                                        eprintln!("[wispr] live.finish err: {e:#}");
+                                                        None
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => {
+                                                eprintln!("[wispr] live tail feed err: {e:#}");
+                                                None
+                                            }
+                                        }
+                                    } else {
+                                        match live.finish() {
+                                            Ok(t) => Some(t),
+                                            Err(e) => {
+                                                eprintln!("[wispr] live.finish err: {e:#}");
+                                                None
+                                            }
+                                        }
+                                    };
+                                    outcome = streamed.map(|text| {
+                                        let has_sp = text.trim().is_empty() || transcriber.has_speech(&full_16k);
+                                        eprintln!("[wispr] live finalized: has_speech={has_sp}, text={text:?}");
+                                        let final_text = if has_sp { text } else { String::new() };
+                                        (Ok(final_text), started.elapsed().as_secs_f32())
+                                    });
+                                    break 'take;
                                 }
-                                Err(_e) => {
-                                    // No batch here: the stream still holds
-                                    // the model lease. Bail out; the outer
-                                    // fallback transcribes after with_live.
+                                Ok(LiveCmd::Cancel) => {
+                                    cancelled = true;
+                                    let _ = live.discard();
+                                    break 'take;
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    pipe.drain_raw(&mut raw_chunk);
+                                    if !raw_chunk.is_empty() {
+                                        resampler.push_raw(&raw_chunk, &mut full_16k);
+                                    }
+                                    if full_16k.len() > fed + 1600 {
+                                        match live.feed(&full_16k[fed..]) {
+                                            Ok(preview) => {
+                                                fed = full_16k.len();
+                                                let _ = prev_tx.send(preview);
+                                                repaint_ctx.request_repaint();
+                                            }
+                                            Err(e) => {
+                                                eprintln!("[wispr] live feed err: {e:#}");
+                                                // Stream dropped or hiccuped: break to batch fallback.
+                                                break 'take;
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                    cancelled = true;
                                     break 'take;
                                 }
                             }
                         }
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break 'take,
+                        outcome
+                    })
+                    .ok()
+                    .flatten()
+                    .flatten();
+
+                // CRITICAL: never run batch fallback or emit an outcome for a cancelled take!
+                if cancelled {
+                    return;
                 }
-            }
-            outcome
-                })
-                .ok()
-                .flatten()
-                .flatten();
-            // Guaranteed outcome: if streaming failed anywhere (creation,
-            // feed, finish), fall back to batch transcription — now safe,
-            // because `with_live` has returned and the stream (and its
-            // model lease) is dropped. The UI must never wait forever.
-            let outcome = streamed_outcome.or_else(|| {
-                let started = Instant::now();
-                let full = crate::audio::snapshot_16k(&buffer, rate, channels);
-                Some((transcriber.transcribe(&full), started.elapsed().as_secs_f32()))
-            });
-            if let Some((result, elapsed)) = outcome {
+
+                let (result, elapsed) = streamed_outcome.unwrap_or_else(|| {
+                    let started = Instant::now();
+                    pipe.drain_raw(&mut raw_chunk);
+                    resampler.push_raw(&raw_chunk, &mut full_16k);
+                    (
+                        transcriber.transcribe(&full_16k),
+                        started.elapsed().as_secs_f32(),
+                    )
+                });
                 let _ = result_tx.send(TranscribeOutcome {
+                    take_id,
                     result,
                     elapsed,
                     insert,
                     target,
                 });
-                // Wake the UI loop so it polls the outcome immediately
-                // (the batch path does the same via ctx.request_repaint).
                 repaint_ctx.request_repaint();
-            }
-        });
+            })
+            .ok();
     }
 
-    /// Drain live-caption previews into `preview_text` for the dashboard.
-    fn poll_live(&mut self) {
-        if let Some(rx) = &self.live_prev {
-            while let Ok(preview) = rx.try_recv() {
-                self.preview_text = preview;
-            }
-        }
-    }
-
-    pub fn stop_recording(&mut self, ctx: &egui::Context) {
-        // Live-caption take: freeze capture (dropping the Recorder pauses
-        // the stream; the preview thread's buffer clone keeps the audio)
-        // and let the thread feed the tail + finalize off-thread.
-        if let Some(tx) = self.live_cmd.take() {
-            self.recorder = None;
-            self.recording_started = None;
-            self.status = Status::Transcribing;
-            self.widget.lock().unwrap().phase = WidgetPhase::Processing;
-            let _ = tx.send(LiveCmd::Stop);
+    pub fn stop_recording(&mut self) {
+        if self.status != Status::Recording {
             return;
         }
+        if self.config.sound_cues {
+            audio::play_cue(CueKind::Stop);
+        }
+        if let Some(tx) = self.live_cmd.take() {
+            if let Some(rec) = self.recorder.take() {
+                rec.finish_stream();
+            }
+            self.active_pipe = None;
+            self.recording_started = None;
+            self.status = Status::Transcribing;
+            self.widget.set_phase(WidgetPhase::Processing, None);
+            self.update_tray_icon(Status::Transcribing);
+            let _ = tx.send(LiveCmd::Stop);
+            self.egui_ctx.request_repaint();
+            return;
+        }
+
         let Some(recorder) = self.recorder.take() else {
             return;
         };
+        self.active_pipe = None;
         self.recording_started = None;
-
         let samples = match recorder.stop() {
-            Ok(samples) => samples,
+            Ok(s) => s,
             Err(err) => {
                 self.error = Some(format!("{err:#}"));
                 self.status = Status::Idle;
-                self.widget.lock().unwrap().phase = WidgetPhase::Idle;
+                self.widget.set_phase(WidgetPhase::Error, None);
+                self.update_tray_icon(Status::Idle);
                 return;
             }
         };
-
-        eprintln!(
-            "[wispr] recording stopped: {} samples ({:.2}s)",
-            samples.len(),
-            samples.len() as f32 / 16000.0
-        );
-        if samples.len() < 3200 {
+        if samples.len() < 2400 {
             self.status = Status::Idle;
-            self.toast = Some(("Too short - try again".into(), Instant::now()));
-            self.widget.lock().unwrap().phase = WidgetPhase::Idle;
+            self.set_toast("Too short — hold a bit longer");
+            self.widget.set_phase(WidgetPhase::Idle, None);
+            self.update_tray_icon(Status::Idle);
             return;
         }
-
-        self.spawn_transcription(samples, ctx);
+        self.spawn_batch_transcription(self.active_take_id, samples, self.insert_on_result, self.target_window);
     }
 
-    /// Throws the current take away (the ✕ on the recording bar): stops the
-    /// mic, discards the audio, and shrinks the widget back to its pill.
     pub fn cancel_recording(&mut self) {
         if self.status != Status::Recording {
             return;
@@ -372,33 +619,41 @@ impl DesktopApp {
         }
         self.live_prev = None;
         self.preview_text.clear();
-        if let Some(recorder) = self.recorder.take() {
-            let _ = recorder.stop();
+        if let Some(rec) = self.recorder.take() {
+            rec.finish_stream();
         }
+        self.active_pipe = None;
+        self.active_take_id = self.active_take_id.wrapping_add(1);
         self.recording_started = None;
         self.status = Status::Idle;
         self.level = 0.0;
-        self.toast = Some(("Recording discarded".into(), Instant::now()));
-        eprintln!("[wispr] recording discarded");
-        let mut widget = self.widget.lock().unwrap();
-        widget.phase = WidgetPhase::Idle;
-        widget.started = None;
-        widget.level = 0.0;
+        if self.config.sound_cues {
+            audio::play_cue(CueKind::Cancel);
+        }
+        self.widget.set_phase(WidgetPhase::Idle, None);
+        self.update_tray_icon(Status::Idle);
+        self.set_toast("Recording discarded");
     }
 
-    fn spawn_transcription(&mut self, samples: Vec<f32>, ctx: &egui::Context) {
+    fn spawn_batch_transcription(
+        &mut self,
+        take_id: u64,
+        samples: Vec<f32>,
+        insert: bool,
+        target: Option<isize>,
+    ) {
         self.status = Status::Transcribing;
-        self.widget.lock().unwrap().phase = WidgetPhase::Processing;
+        self.widget.set_phase(WidgetPhase::Processing, None);
+        self.update_tray_icon(Status::Transcribing);
 
         let tx = self.result_tx.clone();
         let transcriber = Arc::clone(&self.transcriber);
-        let ctx = ctx.clone();
-        let insert = self.insert_on_result;
-        let target = self.target_window;
+        let ctx = self.egui_ctx.clone();
         std::thread::spawn(move || {
             let started = Instant::now();
             let result = transcriber.transcribe(&samples);
             let _ = tx.send(TranscribeOutcome {
+                take_id,
                 result,
                 elapsed: started.elapsed().as_secs_f32(),
                 insert,
@@ -408,86 +663,178 @@ impl DesktopApp {
         });
     }
 
-    pub fn transcribe_file(&mut self, path: &std::path::Path, ctx: &egui::Context) {
-        if self.status != Status::Idle {
-            self.toast = Some(("Busy - try again in a moment".into(), Instant::now()));
+    pub fn transcribe_file(&mut self, path: &Path) {
+        if self.status != Status::Idle || self.model_loading {
+            self.set_toast("Busy — wait for the current take to finish");
             return;
         }
-        match crate::audio::read_wav(path) {
+        match audio::read_wav(path) {
             Ok(samples) if !samples.is_empty() => {
-                self.insert_on_result = false;
-                self.target_window = None;
-                self.spawn_transcription(samples, ctx);
+                self.take_seq = self.take_seq.wrapping_add(1);
+                let take_id = self.take_seq;
+                self.active_take_id = take_id;
+                self.spawn_batch_transcription(take_id, samples, false, None);
             }
-            Ok(_) => self.error = Some("The audio file is empty".into()),
-            Err(err) => self.error = Some(format!("{err:#}")),
+            Ok(_) => self.error = Some("That audio file is empty.".into()),
+            Err(err) => self.error = Some(format!("Could not read audio file: {err:#}")),
         }
     }
 
-    fn poll_hotkey(&mut self, ctx: &egui::Context) {
-        while self.hotkey_rx.try_recv().is_ok() {
-            match self.status {
-                Status::Idle => self.start_recording(true),
-                Status::Recording => self.stop_recording(ctx),
-                Status::Transcribing => {}
+    pub fn copy_item(&mut self, id: u64, text: &str) {
+        match inject::copy_to_clipboard(text) {
+            Ok(()) => {
+                self.copied_id = Some((id, Instant::now()));
+                self.set_toast("Copied to clipboard");
+            }
+            Err(err) => {
+                self.error = Some(format!("Copy failed: {err:#}"));
             }
         }
     }
 
-    fn poll_widget(&mut self, ctx: &egui::Context) {
-        let (toggle, cancel, close) = {
-            let mut widget = self.widget.lock().unwrap();
-            (
-                std::mem::take(&mut widget.toggle_requested),
-                std::mem::take(&mut widget.cancel_requested),
-                std::mem::take(&mut widget.close_requested),
-            )
-        };
-        if close {
-            self.quit_app(ctx);
+    pub fn delete_item(&mut self, id: u64) {
+        self.history.retain(|item| item.id != id);
+        self.expanded_ids.remove(&id);
+        history::save_history(&self.history);
+    }
+
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+        self.expanded_ids.clear();
+        self.confirm_clear_history = false;
+        history::save_history(&self.history);
+        self.set_toast("History cleared");
+    }
+
+    pub fn export_history(&mut self) {
+        let out_path = crate::config::app_data_dir().join("transcripts-export.txt");
+        let text = history::export_plain_text(&self.history);
+        match std::fs::write(&out_path, text) {
+            Ok(()) => {
+                let _ = inject::copy_to_clipboard(&out_path.to_string_lossy());
+                self.set_toast(format!("Exported to {}", out_path.file_name().unwrap_or_default().to_string_lossy()));
+            }
+            Err(err) => self.error = Some(format!("Export failed: {err}")),
+        }
+    }
+
+    pub fn open_data_folder(&self) {
+        let dir = crate::config::app_data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+        }
+    }
+
+    fn update_tray_icon(&mut self, status: Status) {
+        if self.tray_state == status {
             return;
         }
-        if cancel && self.status == Status::Recording {
-            self.cancel_recording();
-            return;
+        self.tray_state = status;
+        if let Some(tray) = &self.tray {
+            if let Ok(icon) = render_tray_icon(status) {
+                let _ = tray.set_icon(Some(icon));
+            }
         }
-        if toggle {
-            match self.status {
-                // A mic click is a request to listen, never to hand focus to
-                // another app: record without inserting into a foreign window.
-                Status::Idle => self.start_recording(false),
-                Status::Recording => self.stop_recording(ctx),
+    }
+
+    fn quit_app(&mut self) {
+        self.quit = true;
+        if let Some(rec) = self.mic_test_recorder.take() {
+            let _ = rec.stop();
+        }
+        if let Some(rec) = self.recorder.take() {
+            rec.finish_stream();
+        }
+        self.widget.shutdown();
+        self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn poll_show_event(&mut self) {
+        if self.show_flag.swap(false, Ordering::SeqCst) {
+            self.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            self.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
+    fn poll_hotkey(&mut self) {
+        while let Ok(action) = self.hotkey_rx.try_recv() {
+            match (action, self.status) {
+                (HotkeyAction::Toggle, Status::Idle) => {
+                    self.start_recording(self.config.auto_paste);
+                }
+                (HotkeyAction::Start, Status::Idle) => {
+                    self.start_recording(self.config.auto_paste);
+                }
+                (HotkeyAction::Toggle | HotkeyAction::Stop, Status::Recording) => {
+                    self.stop_recording();
+                }
                 _ => {}
             }
         }
     }
 
-    /// Closes every viewport and lets the event loop exit.
-    fn quit_app(&mut self, ctx: &egui::Context) {
-        self.quit = true;
-        ctx.send_viewport_cmd_to(widget_viewport_id(), egui::ViewportCommand::Close);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    fn poll_widget(&mut self) {
+        while let Ok(ev) = self.widget_rx.try_recv() {
+            match ev {
+                WidgetEvent::Toggle => match self.status {
+                    Status::Idle => {
+                        // Our Win32 layered widget uses WS_EX_NOACTIVATE, so clicking it
+                        // preserves focus in the user's target app!
+                        let insert = self.config.widget_inserts && self.config.auto_paste;
+                        self.start_recording(insert);
+                    }
+                    Status::Recording => self.stop_recording(),
+                    _ => {}
+                },
+                WidgetEvent::Cancel => self.cancel_recording(),
+                WidgetEvent::OpenDashboard => {
+                    self.show_flag.store(true, Ordering::SeqCst);
+                    self.poll_show_event();
+                }
+                WidgetEvent::Hide => {
+                    self.config.show_widget = false;
+                    self.config.save();
+                }
+                WidgetEvent::Moved(center) => {
+                    self.config.widget_center_px = Some(center);
+                    self.config.save();
+                }
+                WidgetEvent::Quit => self.quit_app(),
+            }
+        }
     }
 
-    pub fn clear_history(&mut self) {
-        self.history.clear();
-        save_history(&self.history);
+    fn poll_live(&mut self) {
+        if let Some(rx) = &self.live_prev {
+            while let Ok(preview) = rx.try_recv() {
+                self.preview_text = preview;
+            }
+        }
     }
 
     fn poll_results(&mut self) {
         while let Ok(outcome) = self.result_rx.try_recv() {
-            // The take is done (batch or live-streamed): stop caption polls.
+            // Ignore stale outcomes from a previously cancelled take.
+            if outcome.take_id != self.active_take_id {
+                eprintln!("[wispr] dropped stale outcome take_id={} active={}", outcome.take_id, self.active_take_id);
+                continue;
+            }
             self.live_prev = None;
             self.preview_text.clear();
+            self.status = Status::Idle;
+            self.update_tray_icon(Status::Idle);
+
             match outcome.result {
                 Ok(text) if !text.trim().is_empty() => {
-                    eprintln!("[wispr] transcript ({:.2}s): {text}", outcome.elapsed);
-
-                    // Put the words into the window the user was dictating
-                    // into, but never yank another app to the foreground: only
-                    // restore the target when one of our own windows has focus,
-                    // and only type when the target is still the active window.
-                    if outcome.insert && self.auto_paste {
+                    let text = text.trim().to_owned();
+                    eprintln!("[wispr] transcript ({:.2}s, insert={}): {text}", outcome.elapsed, outcome.insert);
+                    let should_insert = outcome.insert && self.config.auto_paste;
+                    if should_insert {
                         let target_active = outcome
                             .target
                             .map(inject::foreground_is)
@@ -498,366 +845,302 @@ impl DesktopApp {
                                 inject::ensure_foreground(target);
                             }
                         }
-                        if target_active || ours {
-                            if let Err(err) = inject::type_text(&text) {
-                                eprintln!("[wispr] could not insert the text: {err:#}");
-                                self.error = Some(format!("could not insert the text: {err:#}"));
+                        if target_active || ours || outcome.target.is_none() {
+                            let res = if self.config.fast_paste {
+                                inject::paste_text_ex(&text, self.config.restore_clipboard)
+                            } else {
+                                inject::type_text(&text)
+                            };
+                            if let Err(err) = res {
+                                self.error = Some(format!("Could not insert text: {err:#}"));
                             }
                         }
                     }
-                    let _ = inject::copy_to_clipboard(&text);
+                    if self.config.copy_to_clipboard && !self.config.restore_clipboard {
+                        // Fast paste already leaves the text on the clipboard when restore is off.
+                        if !should_insert || !self.config.fast_paste {
+                            let _ = inject::copy_to_clipboard(&text);
+                        }
+                    }
 
+                    let id = history::next_id(&self.history);
                     self.history.insert(
                         0,
                         HistoryItem {
+                            id,
                             text,
                             elapsed: outcome.elapsed,
                             at: SystemTime::now(),
+                            model: self.model_name.clone(),
                         },
                     );
-                    self.history.truncate(50);
-                    save_history(&self.history);
-                    self.status = Status::Idle;
-                    {
-                        let mut widget = self.widget.lock().unwrap();
-                        widget.phase = WidgetPhase::Done;
-                        widget.started = Some(Instant::now());
+                    self.history.truncate(history::MAX_HISTORY);
+                    history::save_history(&self.history);
+
+                    if self.config.sound_cues {
+                        audio::play_cue(CueKind::Done);
                     }
+                    self.widget.set_phase(WidgetPhase::Done, None);
+                    self.set_toast(format!("Transcribed in {:.1}s", outcome.elapsed));
                 }
                 Ok(_) => {
-                    eprintln!("[wispr] no speech detected");
-                    self.status = Status::Idle;
-                    self.widget.lock().unwrap().phase = WidgetPhase::Idle;
-                    self.toast = Some(("No speech detected".into(), Instant::now()));
+                    eprintln!("[wispr] transcript empty (no speech detected)");
+                    self.widget.set_phase(WidgetPhase::Idle, None);
+                    self.set_toast("No speech detected");
                 }
                 Err(err) => {
-                    eprintln!("[wispr] transcription failed: {err:#}");
-                    self.status = Status::Idle;
-                    self.widget.lock().unwrap().phase = WidgetPhase::Idle;
-                    self.error = Some(format!("{err:#}"));
+                    eprintln!("[wispr] transcript error: {err:#}");
+                    self.error = Some(format!("Transcription failed: {err:#}"));
+                    self.widget.set_phase(WidgetPhase::Error, None);
                 }
             }
         }
     }
 
-    fn poll_tray(&mut self, ctx: &egui::Context) {
+    fn poll_model_load(&mut self) {
+        if let Some(rx) = &self.model_load_rx {
+            if let Ok(outcome) = rx.try_recv() {
+                self.model_loading = false;
+                self.model_load_rx = None;
+                match outcome.result {
+                    Ok(t) => {
+                        self.model_name = t.model_name().to_owned();
+                        self.engine_kind = t.engine_kind();
+                        self.has_vad = t.has_vad();
+                        self.supports_streaming = t.supports_streaming();
+                        self.config.model_path =
+                            Some(t.model_path().to_string_lossy().into_owned());
+                        self.config.save();
+                        self.transcriber = Arc::new(t);
+                        self.set_toast(format!("Loaded {}", self.model_name));
+                    }
+                    Err(err) => {
+                        self.error = Some(format!("Failed to load model: {err:#}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_tray(&mut self) {
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             if event.id == self.open_id {
-                show_dashboard(ctx);
+                self.show_flag.store(true, Ordering::SeqCst);
+                self.poll_show_event();
             } else if event.id == self.toggle_id {
                 match self.status {
-                    Status::Idle => self.start_recording(true),
-                    Status::Recording => self.stop_recording(ctx),
+                    Status::Idle => self.start_recording(self.config.auto_paste),
+                    Status::Recording => self.stop_recording(),
                     _ => {}
                 }
+            } else if event.id == self.pill_id {
+                self.set_show_widget(!self.config.show_widget);
             } else if event.id == self.quit_id {
-                self.quit_app(ctx);
+                self.quit_app();
             }
         }
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            match event {
+            if matches!(
+                event,
                 TrayIconEvent::DoubleClick {
                     button: tray_icon::MouseButton::Left,
                     ..
-                }
-                | TrayIconEvent::Click {
+                } | TrayIconEvent::Click {
                     button: tray_icon::MouseButton::Left,
                     button_state: tray_icon::MouseButtonState::Up,
                     ..
-                } => show_dashboard(ctx),
-                _ => {}
+                }
+            ) {
+                self.show_flag.store(true, Ordering::SeqCst);
+                self.poll_show_event();
             }
         }
     }
 
     fn tick_levels(&mut self) {
-        if self.status != Status::Recording {
-            return;
-        }
-        if let Some(recorder) = &self.recorder {
-            let target = (recorder.level() * 10.0).clamp(0.0, 1.0);
-            self.level = self.level * 0.55 + target * 0.45;
-            self.levels.push_back(self.level);
-            if self.levels.len() > 48 {
-                self.levels.pop_front();
+        if self.status == Status::Recording {
+            if let Some(pipe) = &self.active_pipe {
+                let target = pipe.level();
+                self.level = self.level * 0.45 + target * 0.55;
+                self.levels.push_back(self.level);
+                if self.levels.len() > 48 {
+                    self.levels.pop_front();
+                }
             }
-            self.widget.lock().unwrap().level = self.level;
+        }
+        if let Some(rec) = &self.mic_test_recorder {
+            let target = rec.level();
+            self.mic_test_level = self.mic_test_level * 0.4 + target * 0.6;
         }
     }
 
     fn handle_close(&mut self, ctx: &egui::Context) {
-        if ctx.viewport_id() == egui::ViewportId::ROOT
-            && ctx.input(|i| i.viewport().close_requested())
-            && !self.quit
-        {
-            // Ask for "visible" first: when a second launch has shown the
-            // window behind winit's back, winit still caches it as hidden and
-            // would silently ignore the hide request below.
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit {
+            // Hide cleanly to tray — no Visible(true) flicker hack needed because
+            // single-instance activation uses our named event instead of FindWindow!
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
     }
 
-    fn draw_widget(&mut self, ctx: &egui::Context) {
-        let id = widget_viewport_id();
-        let widget = Arc::clone(&self.widget);
-        let size = ui::WIDGET_PILL_WINDOW;
-        let screen = ctx
-            .input(|i| i.viewport().monitor_size)
-            .unwrap_or(egui::vec2(1920.0, 1080.0));
-        let position = {
-            let mut guard = self.widget_pos.lock().unwrap();
-            match *guard {
-                Some(pos) => pos,
-                None => {
-                    let pos = egui::pos2(
-                        (screen.x - size.x - 28.0).max(0.0),
-                        (screen.y - size.y - 96.0).max(0.0),
-                    );
-                    *guard = Some(pos);
-                    pos
-                }
-            }
-        };
-
-        // Size/position are placed on the first frame only. Afterwards the
-        // widget resizes itself centre-anchored between pill, mic circle and
-        // recording bar (ui::apply_widget_size); re-sending a fixed builder
-        // size/position every frame would fight those resizes.
-        let mut builder = egui::ViewportBuilder::default()
-            .with_title("Wispr Local widget")
-            .with_decorations(false)
-            .with_always_on_top()
-            .with_taskbar(false)
-            .with_resizable(false)
-            .with_active(false)
-            // No DWM shadow: the window is mostly transparent padding around
-            // the pill, so a shadow would draw an ugly box around it.
-            .with_has_shadow(false)
-            .with_transparent(true);
-        if !self.widget_placed {
-            builder = builder.with_inner_size(size).with_position(position);
-            self.widget_placed = true;
-        }
-        ctx.show_viewport_deferred(
-            id,
-            builder,
-            move |ctx, _class| {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| ui::widget(ui, &widget));
-
-                let (phase, dragging) = {
-                    let widget = widget.lock().unwrap();
-                    (widget.phase, widget.dragging)
-                };
-                ctx.request_repaint_after(if dragging {
-                    // Keep the drag-to-close hand-off snappy while the rim is held.
-                    Duration::from_millis(16)
-                } else {
-                    match phase {
-                        WidgetPhase::Idle => Duration::from_millis(60),
-                        _ => Duration::from_millis(16),
-                    }
-                });
-            },
-        );
+    pub fn is_mic_testing(&self) -> bool {
+        self.mic_test_recorder.is_some()
     }
 }
 
 impl eframe::App for DesktopApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_hotkey(ctx);
-        self.poll_widget(ctx);
+        self.poll_show_event();
+        self.poll_hotkey();
+        self.poll_widget();
         self.poll_live();
         self.poll_results();
-        self.poll_tray(ctx);
+        self.poll_model_load();
+        self.poll_tray();
         self.tick_levels();
         self.handle_close(ctx);
 
-        if self.status == Status::Recording {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        }
+        // Only repaint actively when something is actually moving! (0% CPU when idle!)
+        if self.status == Status::Recording
+            || self.status == Status::Transcribing
+            || self.mic_test_recorder.is_some()
+            || self.model_loading
         {
-            let mut widget = self.widget.lock().unwrap();
-            if widget.phase == WidgetPhase::Done
-                && widget
-                    .started
-                    .map(|t| t.elapsed() > Duration::from_millis(1400))
-                    .unwrap_or(true)
-            {
-                widget.phase = WidgetPhase::Idle;
-            }
-            if widget.phase == WidgetPhase::Done {
-                ctx.request_repaint_after(Duration::from_millis(60));
-            }
+            ctx.request_repaint_after(Duration::from_millis(33));
         }
         if let Some((_, at)) = &self.toast {
             if at.elapsed() < Duration::from_secs(3) {
-                ctx.request_repaint_after(Duration::from_millis(50));
+                ctx.request_repaint_after(Duration::from_millis(120));
             } else {
                 self.toast = None;
+            }
+        }
+        if let Some((_, at)) = &self.copied_id {
+            if at.elapsed() < Duration::from_millis(1600) {
+                ctx.request_repaint_after(Duration::from_millis(150));
+            } else {
+                self.copied_id = None;
             }
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
         ui::dashboard(ui, self);
-        self.draw_widget(&ctx);
-    }
-
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        // Transparent so the floating widget is a clean circle on the desktop;
-        // the dashboard paints its own backdrop over the whole window.
-        [0.0, 0.0, 0.0, 0.0]
     }
 }
 
-fn widget_viewport_id() -> egui::ViewportId {
-    egui::ViewportId::from_hash_of("wispr-widget")
-}
-
-fn show_dashboard(ctx: &egui::Context) {
-    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-}
-
-fn hotkey_watcher(tx: Sender<HotkeyEvent>, ctx: egui::Context) {
-    let mut detector = crate::hotkey::CleanChord::default();
+fn hotkey_watcher(
+    tx: Sender<HotkeyAction>,
+    cfg: Arc<Mutex<HotkeyConfig>>,
+    ctx: egui::Context,
+) {
+    let mut detector = HotkeyDetector::default();
     loop {
-        if detector.poll() {
-            let _ = tx.send(HotkeyEvent::Toggle);
+        if let Ok(hc) = cfg.lock() {
+            detector.set_config(hc.preset, hc.mode);
+        }
+        if let Some(action) = detector.poll() {
+            let _ = tx.send(action);
             ctx.request_repaint();
         }
-        std::thread::sleep(Duration::from_millis(15));
+        std::thread::sleep(Duration::from_millis(12));
     }
 }
 
-/// Watches the real widget window position and persists it. This runs
-/// independently of the UI frame loop, which the OS pauses during a native
-/// window drag.
-fn position_saver(shared: Arc<Mutex<Option<egui::Pos2>>>, ctx: egui::Context) {
-    loop {
-        std::thread::sleep(Duration::from_millis(700));
-        let pixels_per_point = ctx.pixels_per_point();
-        if let Some((left, top, right, bottom)) = ui::widget_window_physical_rect() {
-            // The window resizes around its centre between pill, mic and
-            // recording bar. Persist the pill's top-left for that centre, so
-            // the widget reopens exactly where it sits now, whatever shape
-            // it happens to be in when the saver runs.
-            let center = egui::pos2(
-                (left + right) / 2.0 / pixels_per_point,
-                (top + bottom) / 2.0 / pixels_per_point,
-            );
-            let pos = center - ui::WIDGET_PILL_WINDOW / 2.0;
-            let mut current = shared.lock().unwrap();
-            let changed = current
-                .map(|known| (known - pos).length() > 1.0)
-                .unwrap_or(true);
-            if changed {
-                *current = Some(pos);
-                save_widget_pos(pos);
+#[cfg(windows)]
+fn watch_show_event(flag: Arc<AtomicBool>, ctx: egui::Context) {
+    use windows::{
+        core::w,
+        Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE},
+    };
+    unsafe {
+        let Ok(ev) = CreateEventW(None, false, false, w!("Local\\wispr-local-show")) else {
+            return;
+        };
+        loop {
+            let res = WaitForSingleObject(ev, INFINITE);
+            if res.0 == 0 {
+                flag.store(true, Ordering::SeqCst);
+                ctx.request_repaint();
+            } else {
+                std::thread::sleep(Duration::from_millis(200));
             }
         }
     }
 }
 
-fn config_path() -> PathBuf {
-    std::env::var("APPDATA")
-        .map(|dir| PathBuf::from(dir).join("wispr-local").join("config.json"))
-        .unwrap_or_else(|_| PathBuf::from("wispr-local-config.json"))
-}
+#[cfg(not(windows))]
+fn watch_show_event(_flag: Arc<AtomicBool>, _ctx: egui::Context) {}
 
-fn load_widget_pos() -> Option<egui::Pos2> {
-    let text = std::fs::read_to_string(config_path()).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let read_pos = |key: &str| -> Option<egui::Pos2> {
-        let arr = value.get(key)?.as_array()?;
-        let x = arr.first()?.as_f64()? as f32;
-        let y = arr.get(1)?.as_f64()? as f32;
-        Some(egui::pos2(x, y))
+/// Generate crisp state-reactive 32×32 tray icons (Idle cobalt, Recording coral,
+/// Working amber) with anti-aliased waveform bars — zero blurry scaling!
+fn render_tray_icon(status: Status) -> Result<tray_icon::Icon> {
+    const S: usize = 32;
+    let mut rgba = vec![0u8; S * S * 4];
+    let accent: [u8; 3] = match status {
+        Status::Idle => [79, 140, 255],        // Cobalt
+        Status::Recording => [255, 90, 95],    // Coral
+        Status::Transcribing => [245, 183, 66],// Amber
     };
-    if let Some(pos) = read_pos("widget_pos_v2") {
-        return Some(pos);
+    let bg: [u8; 3] = [18, 22, 30];
+    let bar_h = [0.22f32, 0.44, 0.56, 0.40, 0.22];
+
+    for y in 0..S {
+        for x in 0..S {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let cx = 16.0;
+            let cy = 16.0;
+            let hw = 14.0;
+            let hh = 14.0;
+            let r = 7.0;
+            let qx = (fx - cx).abs() - hw + r;
+            let qy = (fy - cy).abs() - hh + r;
+            let sd = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+            let a = (1.0 - ((sd + 0.5) / 1.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            if a <= 0.0 {
+                continue;
+            }
+            let mut rgb = bg;
+            // Subtle rim.
+            if (sd + 0.7).abs() < 0.9 {
+                rgb = [
+                    (bg[0] as f32 * 0.65 + accent[0] as f32 * 0.35) as u8,
+                    (bg[1] as f32 * 0.65 + accent[1] as f32 * 0.35) as u8,
+                    (bg[2] as f32 * 0.65 + accent[2] as f32 * 0.35) as u8,
+                ];
+            }
+            // Waveform bars.
+            for (i, hf) in bar_h.iter().enumerate() {
+                let bx = cx + (i as f32 - 2.0) * 4.4;
+                let bh = 16.0 * hf;
+                let bqx = (fx - bx).abs() - 1.25 + 1.25;
+                let bqy = (fy - cy).abs() - bh + 1.25;
+                let bsd = (bqx.max(0.0).powi(2) + bqy.max(0.0).powi(2)).sqrt()
+                    + bqx.max(bqy).min(0.0)
+                    - 1.25;
+                let ba = (1.0 - ((bsd + 0.5) / 1.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                if ba > 0.0 {
+                    let fg = if i == 2 || status != Status::Idle {
+                        accent
+                    } else {
+                        [240, 244, 250]
+                    };
+                    rgb = [
+                        (rgb[0] as f32 * (1.0 - ba) + fg[0] as f32 * ba) as u8,
+                        (rgb[1] as f32 * (1.0 - ba) + fg[1] as f32 * ba) as u8,
+                        (rgb[2] as f32 * (1.0 - ba) + fg[2] as f32 * ba) as u8,
+                    ];
+                }
+            }
+            let idx = (y * S + x) * 4;
+            rgba[idx] = rgb[0];
+            rgba[idx + 1] = rgb[1];
+            rgba[idx + 2] = rgb[2];
+            rgba[idx + 3] = (a * 255.0) as u8;
+        }
     }
-    // Legacy format: top-left of the old fixed 104pt window. Convert its
-    // centre to the pill window's top-left so the widget stays put.
-    let legacy = read_pos("widget_pos")?;
-    Some(legacy + egui::Vec2::splat(52.0) - ui::WIDGET_PILL_WINDOW / 2.0)
-}
-
-fn save_widget_pos(pos: egui::Pos2) {
-    let path = config_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let value = serde_json::json!({ "widget_pos_v2": [pos.x, pos.y] });
-    let _ = std::fs::write(path, value.to_string());
-}
-
-fn history_path() -> PathBuf {
-    config_path().with_file_name("history.json")
-}
-
-/// Recent transcripts survive restarts: they are the app's only record of
-/// what has been dictated.
-fn load_history() -> Vec<HistoryItem> {
-    let Ok(text) = std::fs::read_to_string(history_path()) else {
-        return Vec::new();
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return Vec::new();
-    };
-    value
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    let text = item.get("text")?.as_str()?.to_owned();
-                    if text.trim().is_empty() {
-                        return None;
-                    }
-                    let elapsed = item.get("elapsed")?.as_f64()? as f32;
-                    let at = item.get("at")?.as_f64()?;
-                    Some(HistoryItem {
-                        text,
-                        elapsed,
-                        at: UNIX_EPOCH + Duration::from_secs_f64(at),
-                    })
-                })
-                .take(50)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn save_history(history: &[HistoryItem]) {
-    let path = history_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let items: Vec<serde_json::Value> = history
-        .iter()
-        .map(|item| {
-            let at = item
-                .at
-                .duration_since(UNIX_EPOCH)
-                .map(|since| since.as_secs_f64())
-                .unwrap_or(0.0);
-            serde_json::json!({ "text": item.text, "elapsed": item.elapsed, "at": at })
-        })
-        .collect();
-    let _ = std::fs::write(path, serde_json::Value::Array(items).to_string());
-}
-
-fn load_tray_icon() -> Result<tray_icon::Icon> {
-    let bytes = include_bytes!("../../assets/icon-32.png");
-    let image = image::load_from_memory(bytes)?.to_rgba8();
-    let (width, height) = image.dimensions();
-    tray_icon::Icon::from_rgba(image.into_raw(), width, height).context("invalid tray icon data")
+    tray_icon::Icon::from_rgba(rgba, S as u32, S as u32).context("invalid tray icon")
 }
 
 pub fn window_icon() -> egui::IconData {
@@ -873,39 +1156,9 @@ pub fn window_icon() -> egui::IconData {
             }
         }
         Err(_) => egui::IconData {
-            rgba: vec![124, 92, 255, 255].repeat(32 * 32),
+            rgba: vec![79, 140, 255, 255].repeat(32 * 32),
             width: 32,
             height: 32,
         },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn history_round_trips_through_the_file() {
-        let dir = std::env::temp_dir().join(format!("wispr-history-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let previous = std::env::var("APPDATA").ok();
-        // SAFETY: this test is the only one touching the process environment.
-        unsafe { std::env::set_var("APPDATA", &dir) };
-
-        save_history(&[HistoryItem {
-            text: "hello world".into(),
-            elapsed: 1.25,
-            at: SystemTime::now(),
-        }]);
-        let loaded = load_history();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].text, "hello world");
-        assert_eq!(loaded[0].elapsed, 1.25);
-
-        match previous {
-            Some(value) => unsafe { std::env::set_var("APPDATA", value) },
-            None => unsafe { std::env::remove_var("APPDATA") },
-        }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

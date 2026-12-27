@@ -4,7 +4,6 @@ use anyhow::{anyhow, Result};
 use arboard::Clipboard;
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 
-/// The window that had focus before we started, unless it belongs to this process.
 #[cfg(windows)]
 pub fn foreground_if_foreign() -> Option<isize> {
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -24,7 +23,11 @@ pub fn foreground_if_foreign() -> Option<isize> {
     }
 }
 
-/// Bring `hwnd` back to the foreground if focus moved elsewhere.
+#[cfg(not(windows))]
+pub fn foreground_if_foreign() -> Option<isize> {
+    None
+}
+
 #[cfg(windows)]
 pub fn ensure_foreground(hwnd: isize) {
     use windows::Win32::{
@@ -38,19 +41,24 @@ pub fn ensure_foreground(hwnd: isize) {
             return;
         }
         let _ = SetForegroundWindow(target);
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(45));
     }
 }
 
-/// Whether `hwnd` is the window that currently has focus.
+#[cfg(not(windows))]
+pub fn ensure_foreground(_hwnd: isize) {}
+
 #[cfg(windows)]
 pub fn foreground_is(hwnd: isize) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-
     unsafe { GetForegroundWindow().0 as isize == hwnd }
 }
 
-/// Whether the focused window belongs to this process.
+#[cfg(not(windows))]
+pub fn foreground_is(_hwnd: isize) -> bool {
+    false
+}
+
 #[cfg(windows)]
 pub fn foreground_is_ours() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -67,32 +75,56 @@ pub fn foreground_is_ours() -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn foreground_is(_hwnd: isize) -> bool {
-    false
-}
-
-#[cfg(not(windows))]
 pub fn foreground_is_ours() -> bool {
     false
 }
 
-#[cfg(not(windows))]
-pub fn ensure_foreground(_hwnd: isize) {}
-
 pub fn copy_to_clipboard(text: &str) -> Result<()> {
     let mut clipboard = Clipboard::new()?;
-    clipboard.set_text(text.to_string())?;
+    clipboard.set_text(text.to_owned())?;
     Ok(())
 }
 
-/// Type text into the focused window as Unicode input (layout independent).
-pub fn type_text(text: &str) -> Result<()> {
-    // If a modifier is still held, the text would become shortcuts.
-    wait_for_modifiers_release(Duration::from_millis(1200));
+/// Fast clipboard paste (`Ctrl+V`). Wait for modifiers to release first so a
+/// held Alt/Shift never mutates the paste chord. Optionally restores the user's
+/// previous clipboard text after the target app finishes reading.
+pub fn paste_text_ex(text: &str, restore_clipboard: bool) -> Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    wait_for_modifiers_release(Duration::from_millis(900));
+
+    let mut clipboard = Clipboard::new()?;
+    let previous = if restore_clipboard {
+        clipboard.get_text().ok()
+    } else {
+        None
+    };
+    clipboard.set_text(text.to_owned())?;
+    std::thread::sleep(Duration::from_millis(35));
 
     let mut enigo = Enigo::new(&Settings::default())
         .map_err(|e| anyhow!("could not initialize input simulation: {e}"))?;
-    // Newlines would execute commands in a terminal; keep it to one line.
+    enigo.key(Key::Control, Direction::Press)?;
+    enigo.key(Key::Unicode('v'), Direction::Click)?;
+    enigo.key(Key::Control, Direction::Release)?;
+
+    if let Some(prev) = previous {
+        std::thread::sleep(Duration::from_millis(160));
+        let _ = clipboard.set_text(prev);
+    }
+    Ok(())
+}
+
+pub fn paste_text(text: &str) -> Result<()> {
+    paste_text_ex(text, true)
+}
+
+/// Type text character-by-character as Unicode input (fallback mode).
+pub fn type_text(text: &str) -> Result<()> {
+    wait_for_modifiers_release(Duration::from_millis(900));
+    let mut enigo = Enigo::new(&Settings::default())
+        .map_err(|e| anyhow!("could not initialize input simulation: {e}"))?;
     let sanitized = text.replace(['\r', '\n'], " ");
     enigo.text(&sanitized)?;
     Ok(())
@@ -116,35 +148,9 @@ fn wait_for_modifiers_release(timeout: Duration) {
         {
             return;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(15));
     }
 }
 
 #[cfg(not(windows))]
 fn wait_for_modifiers_release(_timeout: Duration) {}
-
-/// Paste text into whatever window currently has focus.
-pub fn paste_text(text: &str) -> Result<()> {
-    if text.is_empty() {
-        return Ok(());
-    }
-
-    let mut clipboard = Clipboard::new()?;
-    let previous = clipboard.get_text().ok();
-    clipboard.set_text(text.to_string())?;
-    // Give the clipboard a moment to settle before the target app reads it.
-    std::thread::sleep(Duration::from_millis(60));
-
-    let mut enigo = Enigo::new(&Settings::default())
-        .map_err(|e| anyhow!("could not initialize input simulation: {e}"))?;
-    enigo.key(Key::Control, Direction::Press)?;
-    enigo.key(Key::Unicode('v'), Direction::Click)?;
-    enigo.key(Key::Control, Direction::Release)?;
-
-    // Let the paste happen before restoring the old clipboard.
-    std::thread::sleep(Duration::from_millis(150));
-    if let Some(previous) = previous {
-        let _ = clipboard.set_text(previous);
-    }
-    Ok(())
-}

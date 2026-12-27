@@ -26,7 +26,14 @@ fn handle(mut request: Request, transcriber: &Transcriber) -> Result<()> {
     match (method, url.as_str()) {
         (Method::Get, "/") => respond_html(request, INDEX),
         (Method::Get, "/health") => {
-            let body = serde_json::json!({ "ok": true, "model": transcriber.model_name() });
+            let body = serde_json::json!({
+                "ok": true,
+                "model": transcriber.model_name(),
+                "engine": transcriber.engine_kind().label(),
+                "backend": transcriber.engine_kind().backend_label(),
+                "vad": transcriber.has_vad(),
+                "streaming": transcriber.supports_streaming(),
+            });
             respond_json(request, &body.to_string())
         }
         (Method::Get, "/devices") => {
@@ -41,9 +48,15 @@ fn handle(mut request: Request, transcriber: &Transcriber) -> Result<()> {
                 .read_to_end(&mut body)
                 .context("failed to read request body")?;
             let samples = audio::read_wav_bytes(&body)?;
+            let started = std::time::Instant::now();
             let text = transcriber.transcribe(&samples)?;
-            let body = serde_json::json!({ "text": text });
-            respond_json(request, &body.to_string())
+            let elapsed = started.elapsed().as_secs_f32();
+            let resp = serde_json::json!({
+                "text": text,
+                "elapsed": elapsed,
+                "words": text.split_whitespace().count(),
+            });
+            respond_json(request, &resp.to_string())
         }
         (Method::Post, "/paste") => {
             let mut body = String::new();
