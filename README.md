@@ -10,6 +10,8 @@ Speech is transcribed locally — Parakeet via transcribe.cpp by default (live
 streaming captions, as in T3 Code), with whisper.cpp models also supported.
 Nothing leaves the machine.
 
+> **v2 Redesign:** Completely rebuilt and redesigned from scratch with **Gemini Helium** — replacing the old OpenGL floating widget with a zero-flicker native Win32 layered pill (`WS_EX_NOACTIVATE`), introducing a Graphite Dark/Light desktop studio with History search, live-reloading Dictionary, microphone picker, configurable hotkeys, and eliminating the O(N²) audio cloning and cancelled-take bugs.
+
 ## Overview
 
 [![Wispr Local — app overview](docs/overview-poster.jpg)](docs/overview.mp4)
@@ -113,32 +115,49 @@ use `.\run.ps1` to build-if-missing and run straight away.
 ## The desktop app
 
 Launch `Wispr Local` from the desktop shortcut (or `run.ps1`). It is a native Rust
-application built with `eframe`/`egui`:
+application built with `eframe`/`egui` plus a dedicated native Win32 floating pill:
 
-- **Tray icon** - left click opens the dashboard; the menu has *Open dashboard*,
-  *Toggle dictation* and *Quit Wispr Local*.
-- **Dashboard** - live status, the push-to-talk keys, an animated waveform, recent
-  transcripts with copy buttons, an *Insert at cursor* toggle, and drag & drop
-  for WAV files. Errors (e.g. a failed recording) appear as a banner under the
-  header.
-- **Floating widget** - a small always-on-top mic button you can drag anywhere on
-  screen; its position is remembered between restarts. It pulses while recording,
-  spins while transcribing, and flashes a check when the text has been inserted.
-  Clicking it only listens: the transcript goes to the recent list and the
-  clipboard and is never typed into another app, so a mic click can never hand
-  focus to a different window. Dragging is done from the rim, clicking from the
-  centre, so a tap is never swallowed by a window drag. While you drag, a
-  *Drop to close* target appears at the bottom of the screen; dropping the
-  widget on it closes the app.
-- **Push-to-talk** - tap `Ctrl+Alt` anywhere in Windows to start, speak, then
-  tap it again. The transcript is typed straight into the window you were
-  dictating into (unless *Insert at cursor* is off), so you can keep going or
-  press Enter. It is also left in the clipboard as a fallback.
-- Closing the dashboard hides it to the tray; the app keeps running. Launching
-  it again just reopens the dashboard (single instance).
-- **Your data stays on your machine:** recent transcripts (last 50) live in
-  `%APPDATA%\wispr-local\history.json`; the widget position in `config.json`
-  in the same folder. Nothing is uploaded, ever.
+- **Tray icon** — state-reactive icon (cobalt at idle, coral while recording,
+  amber while finalizing). Left click opens the dashboard; the menu has
+  *Open dashboard*, *Start / stop dictation*, *Show/Hide floating pill*, and
+  *Quit Wispr Local*.
+- **Dashboard (4 tabs, Graphite Dark & Light themes)**:
+  - **Studio** — active hotkey keycaps, sculpted resting & live audio-reactive
+    waveform, real-time streaming captions while speaking, quick *Auto-paste* and
+    *Pill* toggles, today's stats (*dictations*, *words*, *avg speed*), expandable
+    recent transcripts, and drag-and-drop WAV transcription.
+  - **History** — live search, date grouping (*Today* / *Yesterday* / *Earlier*),
+    full wrapped text with *Show full text* expansion, per-item copy feedback and
+    delete, *Export .txt*, and two-step *Clear all* confirmation.
+  - **Dictionary** — visual rule manager (`Heard → Spell as`) with instant preview
+    tester; changes hot-reload into the active model without restarting.
+  - **Settings** — microphone device picker + live *Test mic* level bar,
+    configurable global shortcut (`Ctrl+Alt`, `Ctrl+Shift+Space`, `Ctrl+Space`,
+    `Right Alt`, `F9`, `F8`), *Tap to toggle* or *Hold to talk* mode, fast `Ctrl+V`
+    paste vs. character typing, clipboard restore, subtle synthesized sound cues,
+    floating pill controls & position reset, background model switcher, and
+    Dark/Light theme toggle.
+- **Native Win32 floating pill** — a fixed-size, always-on-top
+  `UpdateLayeredWindow` pill with SDF anti-aliased rendering (no OpenGL, no
+  window resizing, no flickering, no black corners, **0 Hz / 0% CPU at idle**):
+  - Uses `WS_EX_NOACTIVATE` + `MA_NOACTIVATE`, so clicking the pill **never steals
+    focus** from the app you are typing into — dictations insert directly at your
+    cursor. Everything outside the pill hitbox is click-through (`HTTRANSPARENT`).
+  - Smoothly morphs inside its fixed canvas: compact idle capsule → hover mic
+    pill → live `[✕ | audio-reactive waveform | ✓]` recording bar → amber
+    processing spinner → emerald checkmark / coral error flash.
+  - Right-click opens a quick menu (*Start/Stop*, *Open dashboard*, *Reset pill
+    position*, *Hide floating pill*, *Quit*). Dragging it reveals a translucent
+    *Drop to close* target at the bottom-center of the screen.
+- **Global dictation** — tap `Ctrl+Alt` (or your chosen shortcut) anywhere in
+  Windows to start, speak, then tap again (or use *Hold to talk*). Fast `Ctrl+V`
+  paste inserts even long paragraphs instantaneously; text is also kept in the
+  clipboard unless *Restore previous clipboard* is enabled.
+- Closing the dashboard hides it cleanly to the tray. Launching the app again
+  wakes the existing instance via a named Windows event (`Local\wispr-local-show`).
+- **Your data stays on your machine:** transcripts (last 200), settings, and
+  dictionary rules live in `%APPDATA%\wispr-local\` (`history.json`,
+  `config.json`, `dictionary.json`), saved atomically. Nothing is uploaded, ever.
 
 ## CLI modes
 
@@ -198,15 +217,20 @@ browser/WAV upload ────────────────────�
 
 | File | Responsibility |
 |---|---|
-| `app/src/main.rs` | CLI, model resolution, desktop/serve entry points |
-| `app/src/asr.rs` | ASR engines (Parakeet via transcribe-cpp / Whisper via whisper-rs), Silero VAD silence gate, live-caption streaming, non-speech marker cleanup, personal dictionary |
-| `app/src/audio.rs` | WAV decoding, resampling, microphone recording, level meter |
-| `app/src/hotkey.rs` | Dictation chord detection (clean `Ctrl+Alt` tap) |
-| `app/src/inject.rs` | Clipboard + paste into the focused window |
-| `app/src/desktop/mod.rs` | Desktop app: tray, hotkey worker, widget viewport, history & config |
-| `app/src/desktop/ui.rs` | Dashboard and floating widget rendering, theme |
-| `app/src/web.rs` | Optional local HTTP server and JSON API |
-| `app/src/web/index.html` | Optional web UI |
+| `app/src/main.rs` | CLI, model resolution, single-instance mutex + named show-event, entry points |
+| `app/src/config.rs` | Atomic `AppConfig` persistence (hotkey, audio, paste, theme, pill position) |
+| `app/src/history.rs` | Atomic transcript history (up to 200 items), stats, date grouping, export |
+| `app/src/dictionary.rs` | Personal dictionary loader/saver and longest-phrase Unicode replacer |
+| `app/src/asr.rs` | Parakeet (`transcribe-cpp`) & Whisper (`whisper-rs`), Silero VAD, live streaming, model discovery |
+| `app/src/audio.rs` | Lock-free RMS `AudioPipe`, `IncrementalResampler` (O(delta)), WAV I/O, synthesized sound cues |
+| `app/src/hotkey.rs` | Configurable global hotkey detector (*Tap to toggle* & *Hold to talk*) |
+| `app/src/inject.rs` | Fast `Ctrl+V` paste (with optional clipboard restore) and Unicode typing fallback |
+| `app/src/desktop/mod.rs` | Desktop controller, state-reactive tray icons, take generation guards, model hot-swap |
+| `app/src/desktop/theme.rs` | Graphite Dark / Light palettes, typography, vector icons, UI primitives |
+| `app/src/desktop/ui.rs` | Redesigned dashboard (*Studio*, *History*, *Dictionary*, *Settings*) |
+| `app/src/desktop/widget_win.rs` | Native Win32 `UpdateLayeredWindow` pill, SDF renderer, drag-to-close target |
+| `app/src/web.rs` | Optional local HTTP server and JSON API (`/health`, `/devices`, `/transcribe`, `/paste`) |
+| `app/src/web/index.html` | Matching Graphite web UI |
 
 `app/vendor/whisper-rs-sys` is a locally patched copy of the crate to support the
 MinGW toolchain (MSVC-only flags and library naming).
@@ -260,25 +284,56 @@ no network calls. Audio is transcribed on-device; transcripts are stored
 only in `%APPDATA%\wispr-local\history.json` (last 50, deletable any time
 from the dashboard's *Clear all*).
 
-## Performance
+## Performance, Footprint & Why Rust (vs. Electron)
 
-Measured on the author's machine (i5-1235U, Iris Xe iGPU, CPU backend),
-7.9 s test utterance:
+Measured on the author's Windows machine (i5-1235U, Iris Xe iGPU, CPU backend, 150% DPI):
 
-- **Parakeet Q8_0 (transcribe.cpp, CPU)**: batch transcription **0.81 s**;
-  streaming shows the first words ~0.2 s after speech starts and the final
-  text lands ~0.2–0.5 s after you stop (compute overlaps speaking).
-  Silence/noise clips return empty in ~0.2 s (Silero gate: ~5 ms).
-- **Whisper `ggml-small.en` (whisper.cpp, beam search)**: **5.71 s** batch
-  after you stop (~1.4× real time), and it can hallucinate on noise
-  (3 s of static → “(water running)”); the Silero gate now short-circuits
-  those clips to empty before ASR runs.
-- Model weights are memory-mapped and loaded once at startup; the desktop
-  app working set is dominated by the model file's page-cache residency.
-- Optional speed-up: installing the Vulkan SDK and enabling
-  transcribe-cpp's `vulkan` feature roughly halves Parakeet batch time on
-  integrated GPUs (~0.39 s measured via T3 Code's build on the same clip).
-  It is off by default because the SDK is a heavyweight extra prerequisite.
+### Disk Storage (measured after build cleanup)
+
+| Component | Size | Needed at runtime? |
+|---|---|---|
+| `wispr-local.exe` (release) | **34.82 MB** | Yes |
+| MinGW runtime DLLs (3 files) | **3.43 MB** | Yes |
+| **Total app binary** | **38.26 MB** | **Yes** |
+| `models/` (`parakeet-unified-en-0.6b-Q8_0.gguf` + `silero-vad-v6.2-F32.gguf`) | **698.66 MB** | Yes (offline AI model) |
+| `%APPDATA%\wispr-local\` (config + 50 transcripts) | **0.02 MB** | Yes |
+| **Runtime-only total** | **736.94 MB** | **Yes** |
+| Source, vendor, docs, `.git` | **72.80 MB** | No |
+| **Total repo folder (cleaned)** | **809.72 MB (0.79 GB)** | — |
+
+> **Tip to save ~4.6 GB after building:** Cargo's build cache (`app\target\debug\` and `app\target\release\build\`) grows to **~4.6 GB** while compiling C++ dependencies (`whisper.cpp` + `transcribe.cpp`). It is unused at runtime — deleting `app\target\debug\` and `app\target\release\build\` (while keeping `wispr-local.exe` and the 3 MinGW DLLs) drops the repo folder from **~5.33 GB → ~0.79 GB**.
+
+### Rust vs. Electron
+
+| Aspect | Wispr Local (Rust + Win32) | Typical Electron app (without model) |
+|---|---|---|
+| App binary size (excl. AI model) | **38.26 MB** | ~150–300 MB (bundled Chromium + Node) |
+| UI idle CPU | **~1.0% of 1 core** (hotkey watcher; floating pill sleeps at **0 Hz**) | Often 1–5% across renderer/GPU/helper processes |
+| Floating overlay tech | Native Win32 `UpdateLayeredWindow` (`WS_EX_NOACTIVATE`, zero OpenGL, zero focus steal) | Separate Chromium renderer window |
+| Runtime dependencies | Self-contained `.exe` + 3 MinGW DLLs | Chromium + Node runtime |
+
+### Memory (RAM) — Live Idle Measurement
+
+| Metric | Measured (`parakeet-unified-en-0.6b-Q8_0.gguf`) |
+|---|---|
+| **Working Set** (includes memory-mapped model pages) | **864.1 MB** |
+| **Private Memory** (actual committed RAM) | **441.5 MB** |
+| **Threads** | **13** |
+
+Most of the RAM comes from the **600M-parameter Parakeet neural speech model** (697.4 MiB memory-mapped `CPU_Mapped` + 48 `F16` conv weights promoted to `F32` on CPU + decode scratch buffers), not the Rust UI itself. Quit from the tray or drag the pill onto the close target anytime you want all of that RAM back, or switch to a smaller Whisper `.bin` model in *Settings* if you prioritize lower memory over streaming speed.
+
+### Transcription Speed
+
+- **Parakeet Q8_0 (transcribe.cpp, CPU)**:
+  - Live end-to-end physical mic streaming (`4.35–4.41 s` utterances): final text pasted in **1.19–1.20 s** after stop.
+  - Batch transcription (`7.9 s` `test.wav`): **~0.81–2.05 s** (`82 ms` RNN-T decode; warm vs. cold run).
+  - Silero VAD silence gate (`3.0 s` silence): short-circuits to empty in **~65 ms** (zero hallucinations).
+- **Whisper `ggml-small.en` (whisper.cpp, beam search)**: **5.71 s** batch after you stop (~1.4× real time); Silero VAD also gates silence/noise clips before ASR runs.
+- Optional speed-up: installing the Vulkan SDK and enabling transcribe-cpp's `vulkan` feature roughly halves Parakeet batch time on integrated GPUs (~0.39 s measured via T3 Code's build on the same clip). It is off by default because the SDK is a heavyweight extra prerequisite.
+
+## Credits
+
+The v2 rebuild and redesign (native Win32 floating pill, Graphite studio dashboard, streaming audio pipeline, configurable hotkeys, hot-reloading dictionary, and web UI) were redesigned and built from scratch with **Gemini Helium**.
 
 ## License
 
